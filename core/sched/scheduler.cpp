@@ -6,6 +6,7 @@
 #include "server/sink.h"
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -418,6 +419,46 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         hybrid_lookup_ = hybrid_head_ = hybrid_unahead_ = 0;
     }
     RAD_TRY(draft_.configure(dp));
+    if (const char* v = std::getenv("RADIANCE_DRAFT_TRACE"); v && *v && *v != '0') dtrace_on_ = true;
+    conf_on_ = false;
+    conf_.reset();
+    conf_steps_ = 0;
+    if (!cfg.draft_conf_file.empty()) {
+        if (cfg.n_spec <= 0 || prog.drafter.kind != RAD_DRAFT_BLOCK || prog.drafter.depth <= 0 || tree_) {
+            RAD_ERR("--draft-confidence needs a block drafter that proposes a chain, with speculation "
+                    "on (num-speculative-tokens %d, drafter kind %d depth %d%s)", cfg.n_spec,
+                    prog.drafter.kind, prog.drafter.depth, tree_ ? ", a tree" : "");
+            return RAD_E_INVAL;
+        }
+        if (cfg.draft_window == DraftWindow::Adaptive) {
+            RAD_ERR("--draft-confidence and --draft-window adaptive both choose the window; serve one "
+                    "of them");
+            return RAD_E_INVAL;
+        }
+        conf_on_ = true;
+        if (const char* e = std::getenv("RADIANCE_DRAFT_CONF_AHEAD"); e && *e) conf_ahead_ = *e != '0';
+        if (const char* e = std::getenv("RADIANCE_DRAFT_HEAD_GATE"); e && *e) conf_.head_gate = *e != '0';
+        if (conf_.head_gate)
+            RAD_INFO("RADIANCE_DRAFT_HEAD_GATE: the head gate may switch drafting off where plain steps measure faster");
+        if (const char* e = std::getenv("RADIANCE_DRAFT_WARM_SKIP"); e && *e) {
+            long b = 0, p = 0;
+            if (std::sscanf(e, "%ld,%ld", &b, &p) >= 1) {
+                conf_boot_skip_ = b > 0 ? b : 0;
+                conf_prefill_skip_ = p > 0 ? p : 0;
+            }
+        }
+        RAD_INFO("--draft-confidence: window step prices skip the first %lld drafting steps and the first "
+                 "%lld decode steps after each prefill (RADIANCE_DRAFT_WARM_SKIP=B,P)",
+                 (long long)conf_boot_skip_, (long long)conf_prefill_skip_);
+        if (const char* e = std::getenv("RADIANCE_DRAFT_FORCE_K"); e && *e) {
+            conf_.force_k = !std::strcmp(e, "cycle") ? -2 : !std::strcmp(e, "off") ? -3
+                          : (int)std::strtol(e, nullptr, 10);
+            RAD_WARN("RADIANCE_DRAFT_FORCE_K=%s: the window is forced (a measurement, not the policy)", e);
+        }
+        RAD_INFO("--draft-confidence: each step verifies 0..%d of the block's drafts, the window with "
+                 "the most expected tokens a millisecond (calibrated head logits, measured step "
+                 "times); steps are planned after the commit, not issued ahead", cfg.n_spec);
+    }
     /* Prompt lookup as the deployment's only drafter verifies a proposal only when it pays
      * (lookup.h). Not configurable: the one deployment property it needs, the cost of a verify
      * row, is measured. */
@@ -687,6 +728,32 @@ bool Scheduler::committed_seq(uint64_t seq, uint64_t* n_out, bool* live) const {
     return false;
 }
 
+void Scheduler::set_draft_conf(uint64_t id, const float* z, int n) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end()) return;
+    SchedReq& s = *reqs_[(size_t)it->second];
+    if (n > DraftConfSeq::kPos) n = DraftConfSeq::kPos;
+    s.conf.n = n > 0 ? n : 0;
+    for (int j = 0; j < s.conf.n; ++j) s.conf.z[j] = z[j];
+}
+
+/* --draft-confidence: score every pending proposal of `s` against the tokens emitted since
+ * (draft_conf.h), verified or not. */
+void Scheduler::conf_resolve(SchedReq& s, const Request& r) {
+    const int64_t have = (int64_t)r.output.size();
+    for (DraftConfSeq::Pend& p : s.conf.pend) {
+        if (p.base < 0) continue;
+        while (p.next < p.np && p.base + p.next < have) {
+            const bool hit = r.output[(size_t)(p.base + p.next)] == p.tok[p.next];
+            conf_.score(p.next, (double)p.z[p.next], hit);
+            ++p.next;
+            if (!hit) { p.next = p.np; break; }
+        }
+        if (p.next >= p.np) p.base = -1;
+    }
+}
+
 int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_t* parents) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);
@@ -706,7 +773,18 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
      * sequence and expect_draft() cut this one's count to its window, so a longer proposal is cut
      * to the planned count (the window may have moved at the commit since). */
     if (next_open_ && s.entry_next >= 0) {
-        if (draft_.adaptive() && n > s.draft_next) n = s.draft_next;
+        /* --draft-confidence (late-bound): every proposed draft is scored, the window verified. */
+        if (conf_on_ && s.conf.n > 0) {
+            const int np = std::min<int>(std::min<int>(n, s.conf.n), DraftConfSeq::kPos);
+            DraftConfSeq::Pend& p = s.conf.pend[(size_t)s.conf.ring];
+            s.conf.ring = (s.conf.ring + 1) % DraftConfSeq::kPend;
+            p.base = (int64_t)s.req->output.size();
+            p.np = np;
+            p.next = 0;
+            for (int j = 0; j < np; ++j) { p.tok[j] = tokens[j]; p.z[j] = s.conf.z[j]; }
+        }
+        s.conf.n = 0;
+        if ((draft_.adaptive() || conf_on_) && n > s.draft_next) n = s.draft_next;
         if (n != s.draft_next) {
             RAD_ERR("request %llu: %d draft(s) published for a step planned to verify %d",
                     (unsigned long long)id, n, s.draft_next);
@@ -734,6 +812,21 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
     s.n_draft = n;
     s.req->n_draft = n;
     s.req->draft = s.draft;
+    /* --draft-confidence: this proposal is scored against what the sequence emits next, whatever
+     * window the step takes from it. Draft 0 would be the token after the anchor, which output
+     * already ends in. */
+    if (conf_on_ && s.conf.n > 0) {
+        const int np = std::min<int>(std::min<int>(n, s.conf.n), DraftConfSeq::kPos);
+        DraftConfSeq::Pend& p = s.conf.pend[(size_t)s.conf.ring];
+        s.conf.ring = (s.conf.ring + 1) % DraftConfSeq::kPend;
+        p.base = (int64_t)s.req->output.size();
+        p.np = np;
+        p.next = 0;
+        for (int j = 0; j < np; ++j) { p.tok[j] = tokens[j]; p.z[j] = s.conf.z[j]; }
+        s.conf.n = np;
+    } else {
+        s.conf.n = 0;
+    }
     return RAD_OK;
 }
 
@@ -1148,6 +1241,16 @@ int Scheduler::reap(uint64_t id) {
     }
     release_locked(s);
     return RAD_OK;
+}
+
+bool Scheduler::prefill_pending() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!waiting_.empty()) return true;
+    for (int32_t slot : running_)
+        if (slot >= 0 && (size_t)slot < reqs_.size() && reqs_[(size_t)slot] &&
+            reqs_[(size_t)slot]->first_tok_us == 0)
+            return true;
+    return false;
 }
 
 int Scheduler::queue_snapshot(uint64_t* out, int max) const {
@@ -2525,6 +2628,10 @@ const RadBatch* Scheduler::step() {
             }
             if (suffix) ngram = true;
             else if (!r.may_speculate) s.n_draft = 0;
+            else if (s.n_draft == 0 && conf_on_) {
+                /* --draft-confidence: a sequence the head did not draft for (its gate off) takes the
+                 * plain row; the lookup's drafts have no logits to price them by. */
+            }
             else if (s.n_draft == 0) {
                 /* As the only drafter under the adaptive window, the lookup is the head: its
                  * proposal is cut to the sequence's own window. */
@@ -2565,6 +2672,20 @@ const RadBatch* Scheduler::step() {
                 }
             }
             if (!ngram && s.n_draft > cap) s.n_draft = cap;
+            /* --draft-confidence (draft_conf.h): the head's proposal is cut to the window its
+             * calibrated logits pay for, priced against the decode rows planned before it. */
+            if (conf_on_ && !ngram && s.n_draft > 0 && s.conf.n > 0) {
+                int64_t rows_other = 0;
+                double tok_other = 0.0;
+                for (const StepEntry& pe : plan_.e) {
+                    if (pe.is_prefill) continue;
+                    rows_other += pe.n_tokens;
+                    tok_other += 1.0 + 0.5 * (double)pe.n_spec;
+                }
+                const int k = conf_.choose(s.conf.z, s.conf.n, s.n_draft, rows_other, tok_other);
+                s.n_draft = k;
+            }
+            s.conf.n = 0;
             s.draft_ngram = ngram;
             s.draft_suffix = suffix;
             /* No verified position at or past the context end: nothing past ctx_limit_ - 1 has a
@@ -3096,6 +3217,34 @@ void Scheduler::draft_cycle() {
 }
 
 /* ------------------------------------------------------------------ the next step */
+void Scheduler::conf_device_time(double ms) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (plan_.phase != RAD_PHASE_DECODE) return;
+    int64_t rows = 0;
+    for (const StepEntry& e : plan_.e) rows += e.is_prefill ? 0 : e.n_tokens;
+    if (rows > 0 && ms > 0.0) { conf_.step_time((int)rows, ms); conf_dev_timed_ = true; }
+}
+
+void Scheduler::conf_ahead_begin() {
+    std::lock_guard<std::mutex> lk(mu_);
+    conf_ahead_rows_ = 0;
+    conf_ahead_tok_ = 0.0;
+}
+
+void Scheduler::expect_draft_conf(uint64_t id, const float* z, int n, int steps) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end()) return;
+    SchedReq& s = *reqs_[(size_t)it->second];
+    if (n > DraftConfSeq::kPos) n = DraftConfSeq::kPos;
+    if (n < 0) n = 0;
+    double e = 1.0;
+    const int k = n > 0 ? conf_.choose(z, n, std::min(steps, n), conf_ahead_rows_, conf_ahead_tok_, &e) : 0;
+    conf_ahead_rows_ += 1 + k;
+    conf_ahead_tok_ += e;
+    s.draft_next = k;
+}
+
 void Scheduler::expect_draft(uint64_t id, int n) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);
@@ -3156,6 +3305,10 @@ bool Scheduler::ends_every_request() const {
 
 const RadBatch* Scheduler::step_next_locked() {
     if (!step_open_ || next_open_ || plan_.e.empty()) return nullptr;
+    /* --draft-confidence: the window comes from the proposal's logits, read after the commit. A
+     * step behind which the head did not run (its gate off, DraftConf::head_on) has no proposal to
+     * wait for, so it is issued ahead like any plain decode step. */
+    if (conf_on_ && conf_head_now_ && !conf_ahead_) return nullptr;
     /* An admission is a decision about the pool and the queue that the full step makes. */
     if (!waiting_.empty()) return nullptr;
     /* Once the hold is spent, the held chunk goes into the next full step rather than waiting
@@ -3463,6 +3616,7 @@ int Scheduler::commit(StepResult& res) {
                 emit(d >= 0 && d < e.n_spec ? s.draft[d] : s.draft[j], j);
             }
             if (res.token) emit(res.token[i], a);
+            if (conf_on_) conf_resolve(s, r);
             r.n_computed = valid;
             /* The gate's pending proposal against what this step emitted (lookup.h). */
             if (lookup_gate_on_ && s.look.started) {
@@ -3474,6 +3628,7 @@ int Scheduler::commit(StepResult& res) {
                 lookup_.advance(s.look, ts);
             }
             step_decode_tok_ += 1 + a;
+            if (dtrace_on_ && !e.is_prefill) dtrace_ += fmt(" %d:%d", (int)e.n_spec, (int)a);
 
             if (e.n_spec > 0) {
                 draft_.observe(e.n_spec, a);
@@ -3711,6 +3866,41 @@ void Scheduler::step_finished() {
         } else if (plan_.n_spec == 0 && !head && zero && n_rows > 0) {
             draft_.plain_time(n_rows, wall * 1e3);
         }
+    }
+    /* The window's step prices take true decode steps only: no step that carries a prefill chunk,
+     * none of the engine's warm-up (the first conf_boot_skip_ drafting steps of the process: pass
+     * recordings, the first arena loan refill), and none of the first conf_prefill_skip_ decode
+     * steps after a prefill (the loan the prefill recalled refills over the link the verify's pool
+     * reads use). */
+    if (plan_.phase != RAD_PHASE_DECODE) conf_since_prefill_ = 0;
+    if (conf_on_ && plan_.phase == RAD_PHASE_DECODE && wall > 0) {
+        int64_t rows = 0;
+        bool mixed = false;
+        for (const StepEntry& e : plan_.e) {
+            rows += e.is_prefill ? 0 : e.n_tokens;
+            mixed = mixed || e.is_prefill;
+        }
+        ++conf_since_prefill_;
+        if (mixed) conf_since_prefill_ = 0;
+        const bool warm = conf_steps_ >= conf_boot_skip_ && conf_since_prefill_ > conf_prefill_skip_;
+        if (rows > 0 && conf_head_now_ && !conf_dev_timed_ && warm && !mixed)
+            conf_.step_time((int)rows, wall * 1e3);
+        conf_dev_timed_ = false;
+        conf_.observe_step(conf_head_now_, conf_head_prev_, (double)step_decode_tok_, wall * 1e3);
+        conf_head_prev_ = conf_head_now_;
+        if (++conf_steps_ % 256 == 0)
+            RAD_INFO("draft confidence after %lld decode steps:%s", (long long)conf_steps_,
+                     conf_.report().c_str());
+    }
+    if (dtrace_on_) {
+        if (plan_.phase == RAD_PHASE_DECODE && wall > 0 && !dtrace_.empty()) {
+            int64_t rows = 0;
+            for (const StepEntry& e : plan_.e) rows += e.is_prefill ? 0 : e.n_tokens;
+            RAD_INFO("dt rows=%lld ms=%.2f tok=%lld head=%d D=%d%s", (long long)rows, wall * 1e3,
+                     (long long)step_decode_tok_, draft_.head_runs() ? 1 : 0, draft_.step_depth(),
+                     dtrace_.c_str());
+        }
+        dtrace_.clear();
     }
     last_step_at_ = step_end;
     /* So a second call, or one on a loop iteration that ran no step, charges nothing. */
@@ -4066,6 +4256,12 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
                          (long long)cfg_.draft_max_lanes, (long long)gate_load,
                          gated ? "off (plain target steps)" : "on again", (long long)gate_flips_);
         }
+    }
+    /* --draft-confidence's head gate (draft_conf.h): off where plain steps, measured, emit more. */
+    if (conf_on_) {
+        conf_.cycle();
+        if (may_draft && !conf_.head_on()) may_draft = false;
+        conf_head_now_ = may_draft;
     }
     /* The query pass is `block` tokens per drafting sequence, and the builder's staging arrays
      * are sized at max_tok. Unlike a decode step it can put more rows than sequences in a batch,
@@ -4472,6 +4668,16 @@ SchedMetrics Scheduler::metrics_locked() const {
                m.prefix_ckpt_expired = pc_->ckpt_expired();
                m.prefix_released = pc_->released();
                m.prefix_ckpt_released = pc_->ckpt_released();
+               const IPrefixCache::DiskCounts dc = pc_->disk_counts();
+               m.prefix_disk_writes = dc.writes;
+               m.prefix_disk_bytes_written = dc.bytes_written;
+               m.prefix_disk_skipped = dc.skipped;
+               m.prefix_disk_reads = dc.reads;
+               m.prefix_disk_bytes_read = dc.bytes_read;
+               m.prefix_disk_verify_failures = dc.verify_failures;
+               m.prefix_disk_evictions = dc.evictions;
+               m.prefix_disk_used_bytes = dc.used_bytes;
+               m.prefix_disk_cap_bytes = dc.cap_bytes;
                m.prefix_held_tokens = pc_->held_tokens(); }
     m.attn_hit_rate = m.prompt_tokens
         ? (float)((double)m.attn_cached_tokens / (double)m.prompt_tokens) : 0.0f;

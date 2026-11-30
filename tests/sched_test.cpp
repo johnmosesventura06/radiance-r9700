@@ -10662,3 +10662,87 @@ TEST(adaptive_depth_rows_are_issued_ahead_in_a_suffix_deployment_unless_a_sequen
         }
     }
 }
+
+/* ------------------------------------------------------------------ --draft-confidence (draft_conf.h) */
+TEST(draft_conf_calibrates_from_outcomes_not_the_logit) {
+    DraftConf c;
+    /* Unmeasured, a bin reads its prior: the logit's own sigmoid. */
+    CHECK_NEAR(c.p(0, 0.0), 0.5, 1e-9);
+    /* A head that claims 0.95 (z = +3) but is right 30% of the time is read at about 0.3. */
+    for (int i = 0; i < 1000; ++i) c.score(0, 3.0, (i % 10) < 3);
+    CHECK_NEAR(c.p(0, 3.0), 0.3, 0.02);
+    /* Other positions and bins are untouched. */
+    CHECK_NEAR(c.p(1, 3.0), DraftConf::sigmoid(3.0), 1e-9);
+    CHECK(c.p(0, -3.0) < 0.1);
+}
+
+TEST(draft_conf_window_trades_expected_tokens_against_measured_rows) {
+    DraftConf c;
+    /* T(R) = 34 + 19 (R - 1) ms, past the recordings. */
+    for (int r = 1; r <= 6; ++r)
+        for (int i = 0; i < DraftConf::kWarm + 8; ++i) c.step_time(r, 34.0 + 19.0 * (r - 1));
+    CHECK_NEAR(c.cost(3), 72.0, 1e-6);
+    float lo[5] = { -4, -4, -4, -4, -4 }, hi[5] = { 5.5f, 5.5f, 5.5f, 5.5f, 5.5f };
+    /* Drafts that are almost never accepted are not verified: the plain step. */
+    CHECK_EQ(c.choose(lo, 5, 5, 0, 0.0), 0);
+    /* Almost sure drafts pay for every row: (1 + ~5) / 129 > 1 / 34. */
+    CHECK_EQ(c.choose(hi, 5, 5, 0, 0.0), 5);
+    /* The cap is the proposal's length and the deployment's. */
+    CHECK_EQ(c.choose(hi, 3, 5, 0, 0.0), 3);
+    CHECK_EQ(c.choose(hi, 5, 2, 0, 0.0), 2);
+    /* A confident first draft and a hopeless second: verify one. */
+    float mixed[5] = { 5.5f, -4, -4, -4, -4 };
+    CHECK_EQ(c.choose(mixed, 5, 5, 0, 0.0), 1);
+    /* A recording is not a sample: the first kWarm steps of a row count leave its price alone. */
+    DraftConf w;
+    for (int i = 0; i < DraftConf::kWarm; ++i) w.step_time(4, 1000.0);
+    CHECK_EQ(w.cost_samples(4), (int64_t)0);
+}
+
+TEST(draft_conf_a_deep_context_session_keeps_one_row_priced_and_drafting_on) {
+    /* A first real session on the lane: 32K-token tool-calling prompts, so the
+     * wide verifies came first and cost far more a row (2:51 3:82 5:207 ms); the line over all
+     * widths then had its intercept near zero and every 1-row sample was clipped to ~0.2 ms, the
+     * window chose K = 0, drafting measured slower than plain and the head gate switched the head
+     * off for good. Replayed here at the table: the 1-row price must be its own samples. */
+    DraftConf c;
+    for (int i = 0; i < DraftConf::kWarm + 8; ++i) c.step_time(2, 51.2);
+    for (int i = 0; i < DraftConf::kWarm + 21; ++i) c.step_time(3, 82.4);
+    for (int i = 0; i < DraftConf::kWarm + 1; ++i) c.step_time(5, 206.7);
+    for (int i = 0; i < DraftConf::kWarm + 20; ++i) c.step_time(1, 45.0);
+    CHECK(c.cost(1) > 40.0);
+    CHECK(c.cost(1) < 50.0);
+    /* An unsampled width is never priced below a narrower width's own price. */
+    CHECK(c.cost(4) >= c.cost(3));
+    CHECK(c.cost(2) >= c.cost(1));
+    /* A burst far above a width's own price is clipped to twice it, not taken whole. */
+    c.step_time(1, 5000.0);
+    CHECK(c.cost(1) < 2.0 * 45.0 + 1.0);
+    /* Drafts the table has seen accepted are verified: the window is not stuck at K = 0. */
+    for (int i = 0; i < 400; ++i)
+        for (int j = 0; j < 3; ++j) c.score(j, 4.0, true);
+    float hi[3] = { 4.0f, 4.0f, 4.0f };
+    CHECK(c.choose(hi, 3, 3, 0, 0.0) > 0);
+
+    /* The head gate is off by default: plain steps measuring faster never switch the head off. */
+    DraftConf g;
+    for (int i = 0; i < 4000; ++i) {
+        g.cycle();
+        const bool on = g.head_on();
+        CHECK(on);
+        g.observe_step(on, on, 1.0, 100.0);          /* drafting: 0.01 tok/ms */
+    }
+    CHECK_EQ(g.head_switches(), (int64_t)0);
+    /* Opted in (RADIANCE_DRAFT_HEAD_GATE=1), the same traffic with a faster plain measurement
+     * turns it off: the gate is kept for the record. */
+    DraftConf h;
+    h.head_gate = true;
+    bool was_off = false;
+    for (int i = 0; i < 4000; ++i) {
+        h.cycle();
+        const bool on = h.head_on();
+        h.observe_step(on, on, 1.0, on ? 100.0 : 25.0);
+        was_off = was_off || !on;
+    }
+    CHECK(was_off);
+}

@@ -14,6 +14,7 @@
 #pragma once
 #include "batch.h"
 #include "draft.h"
+#include "draft_conf.h"
 #include "lookup.h"
 #include "metrics.h"
 #include "ngram.h"
@@ -92,7 +93,11 @@ struct SchedReq {
      * `draft_filled`, for one, empties the next prefill's history pass (hs = max(draft_filled,
      * ctx_len)), and the MTP head drafts against stale pool contents, making greedy output vary
      * per request with speculation on. */
+    /* --draft-confidence (draft_conf.h): the current proposal's logits and the proposals awaiting
+     * their score. */
+    DraftConfSeq conf;
     void drafter_reset() {
+        conf.reset();
         n_draft      = 0;
         draft_next   = 0;
         draft_suffix = false;
@@ -297,6 +302,10 @@ public:
     /* The waiting queue's request ids in service order, for the live view and for tests (a
      * preempted request re-enters at the front). Returns how many were written. */
     int      queue_snapshot(uint64_t* out, int max) const;
+    /* Whether a prefill may come soon: a request waits for admission, or a running one has no
+     * output token yet (its prompt is still being placed, chunks with decode steps between). The
+     * engine's arena loan regrows at once only when this is false. */
+    bool     prefill_pending() const;
 
     /* ---------------------------------------------------------- who is in flight
      *
@@ -335,6 +344,20 @@ public:
      * (draft_cap): the controller's depth, or what the adaptive policy gives the sequence. */
     /* `parents`: a tree drafter's (rad_drafter_tree), node j + 1's parent node, null for a chain. */
     int      set_draft(uint64_t id, const int32_t* tokens, int n, const int32_t* parents = nullptr);
+    /* --draft-confidence: the head's logit for each of the next set_draft()'s `n` drafts (draft j's
+     * chance of acceptance given drafts before it were accepted, uncalibrated). Call just before
+     * that set_draft(). */
+    void     set_draft_conf(uint64_t id, const float* z, int n);
+    bool     draft_conf_on() const { return conf_on_; }
+    /* --draft-confidence, late-bound issue-ahead (RADIANCE_DRAFT_CONF_AHEAD=1; off by default): the
+     * step behind a draft is issued ahead once the logits are on the host; expect_draft_conf is
+     * expect_draft with the window chosen from them, conf_ahead_begin starts a step's set. */
+    bool     draft_conf_ahead() const { return conf_on_ && conf_ahead_; }
+    void     conf_ahead_begin();
+    /* Late-bound windows: the device ms of the current step (its trunk pass and drafter), priced
+     * by its verify rows; the step's wall time is then not sampled. */
+    void     conf_device_time(double ms);
+    void     expect_draft_conf(uint64_t id, const float* z, int n, int steps);
 
     /* ---------------------------------------------------------- media the encoder owes
      * A request carrying media is admitted only once every item is encoded; until then it keeps
@@ -937,6 +960,27 @@ private:
      * throughput window; metrics() decays what it reports by this. */
     std::chrono::steady_clock::time_point last_step_at_ = std::chrono::steady_clock::now();
     int64_t step_prefill_tok_ = 0, step_decode_tok_ = 0;
+    /* RADIANCE_DRAFT_TRACE: one `dt` line a decode step -- query rows, wall ms, tokens
+     * emitted and each sequence's drafted:accepted -- the per-window cost and the per-position
+     * acceptance the adaptive window decides on, measured on the live engine. */
+    bool        dtrace_on_ = false;
+    std::string dtrace_;
+    /* --draft-confidence (draft_conf.h): on when the deployment has a block drafter and the file;
+     * then no step is issued ahead, since the window is chosen from the proposal's logits, which
+     * the host has only after the commit. */
+    bool        conf_on_ = false;
+    DraftConf   conf_;
+    int64_t     conf_steps_ = 0;
+    /* Whether the head ran behind this step and behind the one before (DraftConf::head_on). */
+    bool        conf_head_now_ = false, conf_head_prev_ = false;
+    bool        conf_dev_timed_ = false;
+    /* RADIANCE_DRAFT_WARM_SKIP=B,P (default 32,2): step prices skip the first B drafting steps of
+     * the process and the first P decode steps after each prefill. */
+    int64_t     conf_boot_skip_ = 32, conf_prefill_skip_ = 2, conf_since_prefill_ = 0;
+    bool        conf_ahead_ = false;   /* RADIANCE_DRAFT_CONF_AHEAD=1: late-bound (its step times are misattributed: 35 vs 41 tok/s) */
+    int64_t     conf_ahead_rows_ = 0;
+    double      conf_ahead_tok_ = 0.0;
+    void        conf_resolve(SchedReq& s, const Request& r);
     /* The step record, picked once at init: with --diagnose the ring is sized and record_step is
      * written into it, without it step_finished calls a no-op. One indirect call a step, no test
      * of the mode and no ring on the serving path. Callers of step_finished hold mu_. */

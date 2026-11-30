@@ -221,9 +221,175 @@ int Engine::step_state_init() {
                      depth_cfg_.load_jump_ms[8][3]);
     }
 
+    if (!cfg_.draft_conf_file.empty()) RAD_TRY(conf_init());
+    RAD_TRY(draft_keep_init());
+
     RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
     RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
     return RAD_OK;
+}
+
+/* --draft-confidence: the folded head (magic "DSPKCONF", u32 dim, u32 vocab, f32 w_h[dim], f32
+ * cm[vocab]) and the plugin's persistent head rows, found by name like the coupled planes. */
+int Engine::conf_init() {
+    const char* path = cfg_.draft_conf_file.c_str();
+    if (!block_drafting()) {
+        RAD_ERR("--draft-confidence %s: this deployment has no block drafter", path);
+        return RAD_E_INVAL;
+    }
+    FILE* f = std::fopen(path, "rb");
+    if (!f) { RAD_ERR("--draft-confidence: cannot open %s", path); return RAD_E_IO; }
+    char magic[8] = {};
+    uint32_t dims[2] = {};
+    bool ok = std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, "DSPKCONF", 8) == 0 &&
+              std::fread(dims, 4, 2, f) == 2 && dims[0] > 0 && dims[1] > 0 && dims[0] <= 65536 &&
+              dims[1] <= (1u << 24);
+    if (ok) {
+        conf_wh_.assign(dims[0], 0.0f);
+        conf_cm_.assign(dims[1], 0.0f);
+        ok = std::fread(conf_wh_.data(), 4, dims[0], f) == dims[0] &&
+             std::fread(conf_cm_.data(), 4, dims[1], f) == dims[1];
+    }
+    std::fclose(f);
+    if (!ok) { RAD_ERR("--draft-confidence: %s is not a folded confidence head", path); return RAD_E_INVAL; }
+    conf_dim_ = dims[0];
+    const Program& prog = ranks_[0]->program;
+    for (size_t i = 0; i < prog.buffers.size(); ++i) {
+        const std::string& name = prog.buffers[i].name;
+        static const char kSuf[] = "dspark_head_x";
+        const size_t n = sizeof kSuf - 1;
+        if (name.size() >= n && name.compare(name.size() - n, n, kSuf) == 0) conf_buf_ = (rad_buf)i;
+    }
+    if (!conf_buf_) {
+        RAD_ERR("--draft-confidence: the model declares no drafter head rows (dspark_head_x); this "
+                "drafter has no confidence head here");
+        return RAD_E_UNSUPPORTED;
+    }
+    const RadBufDecl& d = prog.buffers[conf_buf_].decl;
+    if (d.rank != 2 || d.dtype != RAD_BF16 || d.shape[1] != conf_dim_ || d.kind != RAD_BUF_PERSIST) {
+        RAD_ERR("--draft-confidence: dspark_head_x is not a persistent [rows, %lld] bf16 plane, or "
+                "%s was folded for another model", (long long)conf_dim_, path);
+        return RAD_E_STATE;
+    }
+    if ((int64_t)dims[1] != prog.meta.n_vocab)
+        RAD_WARN("--draft-confidence: %s covers %u tokens, the model %lld", path, dims[1],
+                 (long long)prog.meta.n_vocab);
+    conf_rows_ = d.shape[0];
+    conf_x_host_ = static_cast<uint16_t*>(
+        rad_dev_alloc(conf_rows_ * conf_dim_ * (int64_t)sizeof(uint16_t), RAD_MEM_HOST_PINNED));
+    if (!conf_x_host_) return RAD_E_NOMEM;
+    RAD_TRY(rad_event_create_as(&conf_ev_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    RAD_TRY(rad_event_create_as(&conf_t0_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    RAD_INFO("--draft-confidence: %s (dim %lld, %u predecessor terms); %lld head rows read back a "
+             "step; the step behind a draft is %s", path, (long long)conf_dim_, dims[1],
+             (long long)conf_rows_, sched_.draft_conf_ahead()
+                 ? "issued ahead once the logits land (late-bound window)" : "planned after the commit");
+    return RAD_OK;
+}
+
+int Engine::draft_keep_init() {
+    const char* kv = std::getenv("RADIANCE_DSPARK_KEEP");
+    const char* path = std::getenv("RADIANCE_DSPARK_RANK");
+    if (!kv || !*kv) return RAD_OK;
+    const long keep = std::strtol(kv, nullptr, 10);
+    if (!block_drafting() || keep <= 0) return RAD_OK;
+    if (!path || !*path) {
+        RAD_ERR("RADIANCE_DSPARK_KEEP=%ld needs RADIANCE_DSPARK_RANK=FILE (the experts' ranking)", keep);
+        return RAD_E_INVAL;
+    }
+    /* Basalt's profile: u32 version, stages, experts, slots, n_ranked; then n_ranked (stage, expert)
+     * u16 pairs, the most routed first. */
+    FILE* f = std::fopen(path, "rb");
+    if (!f) { RAD_ERR("RADIANCE_DSPARK_RANK: cannot open %s", path); return RAD_E_IO; }
+    uint32_t h[5] = {};
+    std::vector<uint16_t> pr;
+    bool ok = std::fread(h, 4, 5, f) == 5 && h[1] > 0 && h[1] <= 16 && h[2] > 0 && h[2] <= 4096 && h[4] <= h[3];
+    if (ok) {
+        pr.assign((size_t)h[4] * 2, 0);
+        ok = std::fread(pr.data(), 2, pr.size(), f) == pr.size();
+    }
+    std::fclose(f);
+    if (!ok) { RAD_ERR("RADIANCE_DSPARK_RANK: %s is not an expert ranking", path); return RAD_E_INVAL; }
+    const int n_stage = (int)h[1], n_exp = (int)h[2];
+    std::vector<std::vector<uint8_t>> kept((size_t)n_stage, std::vector<uint8_t>((size_t)n_exp, 0));
+    std::vector<int> took((size_t)n_stage, 0);
+    for (uint32_t i = 0; i < h[4]; ++i) {
+        const int s = pr[(size_t)i * 2], e = pr[(size_t)i * 2 + 1];
+        if (s >= n_stage || e >= n_exp || took[(size_t)s] >= keep) continue;
+        kept[(size_t)s][(size_t)e] = 1;
+        ++took[(size_t)s];
+    }
+    const int64_t n_layer = ranks_[0]->program.meta.n_layers;
+    int patched = 0;
+    for (auto& rk : ranks_) {
+        RAD_TRY(rad_dev_set(rk->device));
+        Program& prog = rk->program;
+        for (size_t wi = 1; wi < prog.weights.size(); ++wi) {
+            WeightInfo& w = prog.weights[wi];
+            for (int s = 0; s < n_stage; ++s) {
+                const std::string a = fmt("blk.%lld.glm_router.correction", (long long)(n_layer + s));
+                const std::string b = a + "_vl";
+                const std::string& nmw = w.name;
+                auto ends = [&](const std::string& t) {
+                    return nmw.size() >= t.size() && nmw.compare(nmw.size() - t.size(), t.size(), t) == 0;
+                };
+                if (!ends(a) && !ends(b)) continue;
+                if (w.stored_dtype != RAD_F32 || w.stored_bytes < (int64_t)n_exp * 4) {
+                    RAD_ERR("RADIANCE_DSPARK_KEEP: %s is not an f32 [%d] correction as stored", nmw.c_str(), n_exp);
+                    return RAD_E_STATE;
+                }
+                std::vector<float> v((size_t)n_exp);
+                const bool dev = w.tier == Tier::VRAM && w.ptr;
+                if (dev) {
+                    RAD_TRY(rad_memcpy_async(v.data(), w.ptr, (int64_t)n_exp * 4, rk->ctx.stream()));
+                    RAD_TRY(rad_stream_sync(rk->ctx.stream()));
+                } else if (w.host_ptr) {
+                    std::memcpy(v.data(), w.host_ptr, (size_t)n_exp * 4);
+                } else {
+                    RAD_ERR("RADIANCE_DSPARK_KEEP: %s has no resident copy to patch", nmw.c_str());
+                    return RAD_E_STATE;
+                }
+                for (int e = 0; e < n_exp; ++e) if (!kept[(size_t)s][(size_t)e]) v[(size_t)e] = -1e30f;
+                if (dev) {
+                    RAD_TRY(rad_memcpy_async(w.ptr, v.data(), (int64_t)n_exp * 4, rk->ctx.stream()));
+                    RAD_TRY(rad_stream_sync(rk->ctx.stream()));
+                } else {
+                    std::memcpy(w.host_ptr, v.data(), (size_t)n_exp * 4);
+                }
+                ++patched;
+            }
+        }
+    }
+    if (!ranks_.empty()) RAD_TRY(rad_dev_set(ranks_[0]->device));
+    if (patched == 0) {
+        RAD_ERR("RADIANCE_DSPARK_KEEP: no drafter router corrections found to restrict");
+        return RAD_E_STATE;
+    }
+    RAD_INFO("DSpark drafter: each stage routes among its %ld most routed of %d experts (%s); %d "
+             "correction plane(s) restricted over %zu rank(s)", keep, n_exp, path, patched, ranks_.size());
+    return RAD_OK;
+}
+
+int Engine::conf_logits(int i, const StepSlot& S, int steps, float* z) const {
+    const int m = std::min(steps, (int)DraftConfSeq::kPos);
+    int got = 0;
+    for (int j = 0; j < m; ++j) {
+        const int64_t row = (int64_t)i * conf_block_ + j;
+        if (row >= conf_rows_) break;
+        const uint16_t* x = conf_x_host_ + row * conf_dim_;
+        double acc = 0.0;
+        for (int64_t k = 0; k < conf_dim_; ++k) {
+            uint32_t u = (uint32_t)x[k] << 16;
+            float v;
+            std::memcpy(&v, &u, 4);
+            acc += (double)v * (double)conf_wh_[(size_t)k];
+        }
+        const int32_t prev = S.tok[j];
+        if (prev >= 0 && (size_t)prev < conf_cm_.size()) acc += conf_cm_[(size_t)prev];
+        z[j] = (float)acc;
+        got = j + 1;
+    }
+    return got;
 }
 
 void Engine::step_state_fini() {
@@ -242,6 +408,12 @@ void Engine::step_state_fini() {
     couple_readback_ = nullptr;
     if (depth_rb_) rad_dev_free(depth_rb_, RAD_MEM_HOST_PINNED);
     depth_rb_ = nullptr;
+    if (conf_x_host_) rad_dev_free(conf_x_host_, RAD_MEM_HOST_PINNED);
+    conf_x_host_ = nullptr;
+    if (conf_ev_) rad_event_destroy(conf_ev_);
+    conf_ev_ = nullptr;
+    if (conf_t0_) rad_event_destroy(conf_t0_);
+    conf_t0_ = nullptr;
     for (RadEvent& e : depth_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
     if (depth_log_) std::fclose(depth_log_);
     depth_log_ = nullptr;
@@ -1173,8 +1345,20 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                                     (int64_t)n * (int64_t)sizeof(RadMtpCoupleState), steps,
                                     r0.ctx.stream()));
     }
+    if (conf_x_host_) {
+        const void* src = r0.ctx.buf_ptr(conf_buf_);
+        const int64_t rows = std::min<int64_t>((int64_t)n * block, conf_rows_);
+        if (!src) return RAD_E_STATE;
+        RAD_TRY(rad_memcpy_async(conf_x_host_, src, rows * conf_dim_ * (int64_t)sizeof(uint16_t),
+                                 r0.ctx.stream()));
+        conf_block_ = block;
+    }
     RAD_TRY(rad_memcpy_async(slots_host_, r0.step_slots,
                              (int64_t)cfg_.max_seqs * (int64_t)sizeof(StepSlot), r0.ctx.stream()));
+    if (conf_x_host_ && conf_ev_) {
+        RAD_TRY(rad_event_record(conf_ev_, r0.ctx.stream()));
+        conf_ev_armed_ = true;
+    }
     block_rows_ = n;
     return RAD_OK;
 }
@@ -1229,6 +1413,13 @@ int Engine::finish_block_drafter(const StepOut& so) {
         if (!r0.sampler.allows_speculation(block_row_[(size_t)i].seq)) continue;
         const uint64_t seq = block_row_[(size_t)i].seq;
         const StepSlot& S = slots_host_[block_row_[(size_t)i].card];
+        /* --draft-confidence: draft j's logit from its head row j (the row whose prediction it is)
+         * and its predecessor, the anchor for j = 0 (model.py DSparkConfidenceHead). */
+        if (conf_x_host_ && !tree_) {
+            float z[DraftConfSeq::kPos];
+            const int got = conf_logits(i, S, steps, z);
+            sched_.set_draft_conf(seq, z, got);
+        }
         const int rc = sched_.set_draft(seq, d, steps, tree_ ? S.par : nullptr);
         if (mtp_couple_)
             RAD_TRY(bind_couple(seq, i, steps, rc == RAD_OK, block_row_[(size_t)i].card));
