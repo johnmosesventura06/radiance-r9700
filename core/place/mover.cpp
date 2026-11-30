@@ -10,9 +10,16 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <condition_variable>
+#include <cstdio>
 #include <cstring>
+#include <deque>
+#include <dirent.h>
 #include <map>
+#include <mutex>
 #include <queue>
+#include <set>
+#include <thread>
 #include <unordered_map>
 
 namespace rad {
@@ -71,8 +78,127 @@ void Residency::begin_transfer(rad_weight w, void* ptr, RadEvent ready) {
     note(w);
 }
 
+/* ---- the relay pool --------------------------------------------------------------------------
+ *
+ * A relayout costs the host more than the read it follows: an iq3_xxs expert packs at about
+ * 3.5 GB/s on one thread against an NVMe's 10 GB/s or more, so relaying each window inline
+ * would make the drive wait on the CPU. With a pool, this thread preads a window, hands its
+ * relaid weights to the pool and goes on to read the next window; a window's copies are issued
+ * once its relays finish (finish_window), at the latest when the window comes round again, and
+ * every window still out is finished before `done` is recorded. The four windows are the
+ * pipeline's depth. Each relaid weight is one job, so a window's weights pack side by side.
+ *
+ * Bytes are the inline path's: the same hook on the same planes into the same window offset. */
+struct Mover::RelayPool {
+    /* A relayout of rows [r0, r1) of e's weight (r1 -1: all of it), or, with `file`, a pread of
+     * [off, off + len) into `out` (a window's run split for queue depth). */
+    struct Job {
+        const Mover* m; const FileExt* e; const uint8_t* in; char* out; int w;
+        int64_t r0 = 0, r1 = -1;
+        FileTier* file = nullptr;
+        uint64_t off = 0;
+        int64_t len = 0, cap = 0;
+    };
+    std::mutex              mu;
+    std::condition_variable work, done;
+    std::deque<Job>         q;
+    std::vector<int>        left, status;     /* by window: jobs not finished, first failure */
+    std::vector<uint64_t>   ns;               /* by window: host time its relays took */
+    std::vector<std::thread> threads;
+    bool                    stop = false;
+
+    RelayPool(int n_threads, int n_windows)
+        : left((size_t)n_windows, 0), status((size_t)n_windows, 0), ns((size_t)n_windows, 0) {
+        for (int i = 0; i < n_threads; ++i) threads.emplace_back([this] { run(); });
+    }
+    ~RelayPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        work.notify_all();
+        for (std::thread& t : threads) t.join();
+    }
+    void run() {
+        std::unique_lock<std::mutex> lk(mu);
+        for (;;) {
+            work.wait(lk, [&] { return stop || !q.empty(); });
+            if (q.empty()) return;     /* stopping, and nothing queued is left behind */
+            const Job j = q.front();
+            q.pop_front();
+            lk.unlock();
+            uint64_t t = 0;
+            const int st = j.file ? j.file->read(j.off, j.len, j.out, j.cap)
+                                  : j.m->relay_extent(*j.e, j.in, j.out, &t, j.r0, j.r1);
+            lk.lock();
+            ns[(size_t)j.w] += t;
+            if (st < 0 && status[(size_t)j.w] == 0) status[(size_t)j.w] = st;
+            if (--left[(size_t)j.w] == 0) done.notify_all();
+        }
+    }
+    /* A read goes ahead of the relays already queued: the window it fills is what the issuing
+     * thread waits on, while the relays only have to finish before their window comes round. */
+    void submit(const Job& j) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            ++left[(size_t)j.w];
+            if (j.file) q.push_front(j);
+            else q.push_back(j);
+        }
+        work.notify_one();
+    }
+    bool idle(int w) {
+        std::lock_guard<std::mutex> lk(mu);
+        return left[(size_t)w] == 0;
+    }
+    /* Waits for window `w`'s jobs; returns their first failure and takes their host time. */
+    int wait(int w, uint64_t* t) {
+        std::unique_lock<std::mutex> lk(mu);
+        done.wait(lk, [&] { return left[(size_t)w] == 0; });
+        *t = ns[(size_t)w];
+        ns[(size_t)w] = 0;
+        const int st = status[(size_t)w];
+        status[(size_t)w] = 0;
+        return st;
+    }
+};
+
+void Mover::RelayPoolFree::operator()(RelayPool* p) const { delete p; }
+
+namespace {
+/* The host's physical cores (distinct package and core ids), or half the logical CPUs when sysfs
+ * does not say. */
+int physical_cores() {
+    std::set<std::pair<int, int>> cores;
+    if (DIR* d = opendir("/sys/devices/system/cpu")) {
+        while (const dirent* de = readdir(d)) {
+            int cpu = -1;
+            char tail = 0;
+            if (std::sscanf(de->d_name, "cpu%d%c", &cpu, &tail) != 1 || cpu < 0) continue;
+            int id[2] = { -1, -1 };
+            const char* const leaf[2] = { "physical_package_id", "core_id" };
+            for (int k = 0; k < 2; ++k) {
+                char path[160];
+                std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu,
+                              leaf[k]);
+                if (FILE* f = std::fopen(path, "r")) {
+                    if (std::fscanf(f, "%d", &id[k]) != 1) id[k] = -1;
+                    std::fclose(f);
+                }
+            }
+            if (id[0] >= 0 && id[1] >= 0) cores.insert({ id[0], id[1] });
+        }
+        closedir(d);
+    }
+    if (!cores.empty()) return (int)cores.size();
+    return std::max(1, (int)std::thread::hardware_concurrency() / 2);
+}
+}  /* namespace */
+
 /* ------------------------------------------------------------------ the mover */
 Mover::~Mover() {
+    /* The relay pool's threads first: a relay still running writes into a read window. */
+    relay_pool_.reset();
     /* Drain the stream first: its queued gate waits, event records and copies refer to the
      * events and memory freed below. */
     if (mover_) {
@@ -367,6 +493,42 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     win_ev_.assign((size_t)n_windows_, nullptr);
     win_rec_.assign((size_t)n_windows_, 0);
     for (RadEvent& e : win_ev_) RAD_TRY(rad_event_create_as(&e, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    win_cps_.assign((size_t)n_windows_, {});
+    win_relay_.assign((size_t)n_windows_, 0);
+    relay_fifo_.clear();
+
+    /* The relay pool, when the file stager may read a relaid weight: a routed unit the stager
+     * could cover (MoveUnit::file_direct) with a weight not stored as it is read. */
+    relay_pool_.reset();
+    relay_threads_ = 1;
+    bool relaid = false;
+    for (const MoveUnit& mu : plan.units) {
+        if (relaid || mu.access != RAD_ACCESS_CONDITIONAL || !mu.file_direct) continue;
+        for (rad_weight w : mu.weights)
+            if (!weight_file_direct(prog.weights[w], prog.ctx.world_size)) relaid = true;
+    }
+    if (windows_ && relaid) {
+        int n = cfg_.relay_threads;
+        if (n <= 0) {
+            const char* env = std::getenv("RADIANCE_FILE_RELAY_THREADS");
+            n = env && *env ? std::atoi(env) : 8;
+            const int cap = std::max(1, (physical_cores() - 2) / std::max(1, prog.ctx.world_size));
+            n = std::max(1, std::min(n, cap));
+        }
+        relay_threads_ = std::min(n, 64);
+        int sp = cfg_.relay_split;
+        if (sp == 0) {
+            const char* env = std::getenv("RADIANCE_FILE_RELAY_SPLIT");
+            sp = env && *env && std::atoi(env) == 0 ? -1 : 1;
+        }
+        relay_split_ = sp > 0;
+        if (relay_threads_ > 1)
+            relay_pool_.reset(new RelayPool(relay_threads_, n_windows_ + 1));   /* + the reads */
+        RAD_INFO("mover: file-tier relayout on read %s", relay_threads_ > 1
+                     ? fmt("on %d threads%s", relay_threads_,
+                           relay_split_ ? ", reads and relays split across them" : "").c_str()
+                     : "inline, on this thread");
+    }
 
     const int lead = std::max(1, cfg_.max_lead_dispatches);
     lead_.assign((size_t)lead + 1, nullptr);
@@ -558,8 +720,28 @@ int Mover::start_stage(int32_t unit, int64_t slab_slot) {
         const MoveUnit& mu = plan_->units[(size_t)unit];
         for (size_t k = 0; k < mu.weights.size(); ++k) {
             const WeightInfo& w = prog_->weights[mu.weights[k]];
-            RAD_TRY(file_.read(w.file_offset, w.stored_bytes, stage + mu.offset[k],
-                               stage_stride_ - mu.offset[k]));
+            const FileExt e = file_ext(w, stage + mu.offset[k], false, false);
+            if (!e.relay) {
+                RAD_TRY(file_.read(w.file_offset, w.stored_bytes, stage + mu.offset[k],
+                                   stage_stride_ - mu.offset[k]));
+                continue;
+            }
+            /* Relaid: its planes into the relay input (from the aligned block below their first
+             * byte, the O_DIRECT fast path), then the stored form into the slot. */
+            if (w.stored_bytes > stage_stride_ - mu.offset[k]) return RAD_E_SCRATCH;
+            const int64_t A = DirectFile::alignment();
+            const int64_t fs = e.foff / A * A, want = FileTier::direct_align(e.foff - fs + e.bytes);
+            if (relay_in_bytes_ < want) {
+                relay_in_.reset((uint8_t*)std::aligned_alloc((size_t)A, (size_t)want));
+                relay_in_bytes_ = relay_in_ ? want : 0;
+                if (!relay_in_) return RAD_E_NOMEM;
+            }
+            RAD_TRY(file_.read((uint64_t)fs, e.foff - fs + e.bytes, relay_in_.get(), relay_in_bytes_));
+            uint64_t ns = 0;
+            const int rs = relay_extent(e, relay_in_.get() + (e.foff - fs), stage + mu.offset[k], &ns);
+            stats_.ssd_relay_ns += ns;
+            ++stats_.ssd_relaid;
+            RAD_TRY(rs);
         }
         ++stats_.ssd_reads;
         stats_.ssd_bytes += (uint64_t)us.bytes;
@@ -598,13 +780,15 @@ int Mover::start_stage(int32_t unit, int64_t slab_slot) {
 
 /* ---- staging within a pass (see mover.h) ---------------------------------------------------- */
 int Mover::stage_units(const std::vector<int32_t>& units, char* dst, int64_t cap, RadEvent after,
-                       RadEvent done, std::vector<int32_t>* staged) {
+                       RadEvent done, std::vector<int32_t>* staged, RadStream on) {
     const StageSpan one{dst, cap};
-    return stage_units(units, &one, 1, after, done, staged);
+    return stage_units(units, &one, 1, after, done, staged, on);
 }
 
 int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans, int n_spans,
-                       RadEvent after, RadEvent done, std::vector<int32_t>* staged) {
+                       RadEvent after, RadEvent done, std::vector<int32_t>* staged,
+                       RadStream on) {
+    RadStream const qs = on ? on : mover_;
     if (!plan_ || !spans || n_spans < 1 || n_spans > 2 || !staged || !done) return RAD_E_INVAL;
     for (int k = 0; k < n_spans; ++k)
         if (!spans[k].dst) return RAD_E_INVAL;
@@ -642,7 +826,7 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
         ++taken;
     }
     if (taken == 0) return RAD_OK;
-    if (after) RAD_TRY(rad_event_wait(mover_, after));
+    if (after) RAD_TRY(rad_event_wait(qs, after));
     stage_segs_.clear();
     for (const StagePick& p : stage_picks_) {
         if (!p.dst) continue;
@@ -656,8 +840,8 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
         stats_.staged_bytes += (uint64_t)p.bytes;
     }
     RAD_TRY(rad_memcpy_list_async(stage_segs_.data(), (int)stage_segs_.size(), RAD_COPY_YIELD,
-                                  mover_));
-    RAD_TRY(rad_event_record(done, mover_));
+                                  qs));
+    RAD_TRY(rad_event_record(done, qs));
     for (const StagePick& p : stage_picks_) {
         if (!p.dst) continue;
         const MoveUnit& mu = plan_->units[(size_t)p.u];
@@ -695,16 +879,111 @@ namespace {
  * tier (megabytes read for nothing). 256 KiB is above every padding and below every expert this
  * engine serves. */
 constexpr int64_t kReadThrough = (int64_t)256 << 10;
+/* With a relay pool, a window's runs are read in pieces of this many bytes at once, and a relaid
+ * weight relays in jobs of about this many stored bytes (rows apart, weight_relaid_by_rows): an
+ * iq3_xxs DS41 gate_up (9 MB) is 9 jobs, its window's 14 MB 4 reads. Both a multiple of the
+ * O_DIRECT alignment. */
+constexpr int64_t kReadPiece  = (int64_t)4 << 20;
+constexpr int64_t kRelayPiece = (int64_t)1 << 20;
+constexpr int64_t kSplitMax   = (int64_t)64 << 20;   /* a read this small is split (decode) */
 
 }  /* namespace */
 
-bool Mover::on_file_tier(const std::vector<int32_t>& units) const {
-    for (int32_t u : units) {
-        if (u < 0 || (size_t)u >= unit_.size()) continue;
-        const UnitState& us = unit_[(size_t)u];
-        if (us.tier == Tier::SSD && us.slab_slot < 0 && us.klass >= 0) return true;
+/* ---- relayout on read ------------------------------------------------------------------------
+ *
+ * A weight whose kernel stores something other than its container planes (GGUF-block experts the
+ * kernel reads as llama.cpp's blocks, packed from the planes at load) is still file-capable when
+ * the kernel has a relayout (weight_file_relaid, PlannerInput::file_relayout): the read takes the
+ * planes' one container range and the relayout writes the stored form beside it in host memory,
+ * where the copy to the destination starts. It is the loader's own call
+ * (weight_relayout_planes), so the destination receives the bytes a resident copy would hold. */
+Mover::FileExt Mover::file_ext(const WeightInfo& w, char* dst, bool hot, bool deposit) const {
+    FileExt e{ (int64_t)w.file_offset, w.stored_bytes, dst, hot, deposit, nullptr, w.stored_bytes };
+    if (weight_file_direct(w, prog_->ctx.world_size)) return e;
+    int64_t lo = INT64_MAX, hi = 0;
+    for (int k = 0; k < w.n_sel; ++k) {
+        lo = std::min(lo, (int64_t)w.file_plane_offset[k]);
+        hi = std::max(hi, (int64_t)w.file_plane_offset[k] + weight_plane_bytes(w, k));
     }
+    e.foff = lo;
+    e.bytes = hi - lo;
+    e.relay = &w;
+    return e;
+}
+
+/* The stored form of relaid extent `e` into `out` (e.out bytes), from `in`, where container byte
+ * e.foff was read to. Const and reading only the program and the window, so a relay pool thread
+ * may run it beside this one (layout hooks are called concurrently at load as well). */
+int Mover::relay_extent(const FileExt& e, const uint8_t* in, char* out, uint64_t* ns,
+                        int64_t r0, int64_t r1) const {
+    const WeightInfo& w = *e.relay;
+    const uint8_t* src[RAD_ENC_MAX_PLANES] = {};
+    for (int k = 0; k < w.n_sel; ++k) src[k] = in + ((int64_t)w.file_plane_offset[k] - e.foff);
+    const auto t0 = std::chrono::steady_clock::now();
+    const int st = weight_relayout_planes(*prog_, w, src, out, e.out, r0, r1);
+    *ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now() - t0).count();
+    if (st < 0) {
+        char enc[256];
+        rad_enc_format(&w.enc, enc, sizeof enc);
+        RAD_ERR("file tier: the relayout of '%s' (%s) from its container planes (%s) failed: %s",
+                w.name.c_str(), w.layout_tag.c_str(), enc, rad_strerror(st));
+    }
+    return st;
+}
+
+int Mover::issue_window(int w) {
+    char* win = windows_ + (int64_t)w * RAD_PLACE_FILE_WINDOW_BYTES;
+    for (const FileCp& c : win_cps_[(size_t)w]) {
+        dev_page_invalidate(c.dst, c.bytes);
+        RAD_TRY(rad_memcpy_async(c.dst, win + (c.relay ? c.ro : c.wo), c.bytes,
+                                 wst_ ? wst_ : mover_));
+    }
+    RAD_TRY(rad_event_record(win_ev_[(size_t)w], wst_ ? wst_ : mover_));
+    win_rec_[(size_t)w] = 1;
+    return RAD_OK;
+}
+
+int Mover::finish_window(int w) {
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t t = 0;
+    const int st = relay_pool_->wait(w, &t);
+    stats_.ssd_relay_wait_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - t0).count();
+    stats_.ssd_relay_ns += t;
+    win_relay_[(size_t)w] = 0;
+    relay_fifo_.erase(std::remove(relay_fifo_.begin(), relay_fifo_.end(), w), relay_fifo_.end());
+    RAD_TRY(st);
+    return issue_window(w);
+}
+
+void Mover::abandon_relays() {
+    for (int w : relay_fifo_) {
+        uint64_t t = 0;
+        (void)relay_pool_->wait(w, &t);
+        win_relay_[(size_t)w] = 0;
+    }
+    relay_fifo_.clear();
+}
+
+bool Mover::on_file_tier(const std::vector<int32_t>& units) const {
+    for (int32_t u : units)
+        if (on_file_tier(u)) return true;
     return false;
+}
+
+int Mover::unit_place(int32_t u) const {
+    if (u < 0 || (size_t)u >= unit_.size()) return -1;
+    const UnitState& us = unit_[(size_t)u];
+    if (us.slab_slot >= 0 || us.tier == Tier::VRAM) return 0;
+    if (us.tier == Tier::SSD) return 2;
+    return 1;
+}
+
+bool Mover::on_file_tier(int32_t u) const {
+    if (u < 0 || (size_t)u >= unit_.size()) return false;
+    const UnitState& us = unit_[(size_t)u];
+    return us.tier == Tier::SSD && us.slab_slot < 0 && us.klass >= 0;
 }
 
 bool Mover::routes_any(const std::vector<int32_t>& units, const int32_t* ecnt,
@@ -719,7 +998,8 @@ bool Mover::routes_any(const std::vector<int32_t>& units, const int32_t* ecnt,
 }
 
 void Mover::cover_file_units(const std::vector<int32_t>& more) {
-    /* A unit whose container bytes are not its kernel's layout cannot be read back. */
+    /* A unit whose container bytes are not its kernel's layout cannot be read back, unless the
+     * read relays them (MoveUnit::file_direct covers both: see file_ext). */
     for (int32_t u : more)
         if (u >= 0 && (size_t)u < file_ok_.size() && plan_->units[(size_t)u].file_direct)
             file_ok_[(size_t)u] = 1;
@@ -791,9 +1071,12 @@ int32_t Mover::pick_victim(int32_t klass, const int32_t* protect, int n_protect,
 
 int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_t cap,
                             RadEvent after, RadEvent done, FileRead* rd, const int32_t* ecnt,
-                            int32_t n_expert, const int32_t* protect, int n_protect) {
-    if (!plan_ || !dst || !rd || !done) return RAD_E_INVAL;
+                            int32_t n_expert, const int32_t* protect, int n_protect, bool plain,
+                            FileAsync* async) {
+    if (!plan_ || !dst || !rd || !done || (async && !plain)) return RAD_E_INVAL;
+    if (async) { async->ext.clear(); async->after = after; async->done = done; }
     if (!file_.ok() || !windows_ || n_windows_ <= 0) return RAD_E_STATE;
+    if (!relay_fifo_.empty()) abandon_relays();   /* left by a read that failed */
 
     /* The layout in `dst`, unit by unit in the order given after what earlier calls for the
      * layer packed, and every weight's extent. */
@@ -824,7 +1107,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
          * bookkeeping (the container is ground truth), so a mistake costs one future
          * re-read. No free slot, no heat, or no move record: the buffer path below, as
          * before. */
-        if (plan_->dynamic && heat_ && heat_->admit_hot(u) && !unit_in_flight(u)) {
+        if (!plain && plan_->dynamic && heat_ && heat_->admit_hot(u) && !unit_in_flight(u)) {
             ClassPools& cp = pools_[(size_t)us.klass];
             const int rec = free_move_record();
             int64_t slot = -1;
@@ -847,8 +1130,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 for (size_t k = 0; k < mu.weights.size(); ++k) {
                     const WeightInfo& w = prog_->weights[mu.weights[k]];
                     if (w.stored_bytes <= 0) continue;  /* nothing to read, nothing to place */
-                    fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
-                                             base + mu.offset[k], true, false });
+                    fext_.push_back(file_ext(w, base + mu.offset[k], true, false));
                 }
                 rd->promoted.push_back(u);
                 fbase_.push_back(base);
@@ -864,7 +1146,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
          * relabelled back to the file tier, copyless (the container holds every unit's bytes),
          * provided it is colder than this one (pick_victim). The slot it gives up feeds a later
          * deposit after the quarantine; this read takes the buffer path. */
-        if (plan_->dynamic && heat_ && !unit_in_flight(u)) {
+        if (!plain && plan_->dynamic && heat_ && !unit_in_flight(u)) {
             ClassPools& cp = pools_[(size_t)us.klass];
             const int rec = free_move_record();
             int64_t g = -1;
@@ -919,8 +1201,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 for (size_t k = 0; k < mu.weights.size(); ++k) {
                     const WeightInfo& w = prog_->weights[mu.weights[k]];
                     if (w.stored_bytes <= 0) continue;   /* nothing to read, nothing to place */
-                    fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
-                                             slot + mu.offset[k], false, true });
+                    fext_.push_back(file_ext(w, slot + mu.offset[k], false, true));
                 }
                 for (size_t k = 0; k < mu.weights.size(); ++k)
                     res_.publish(mu.weights[k],
@@ -938,8 +1219,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
         for (size_t k = 0; k < mu.weights.size(); ++k) {
             const WeightInfo& w = prog_->weights[mu.weights[k]];
             if (w.stored_bytes <= 0) continue;          /* nothing to read, and nothing to place */
-            fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
-                                     dst + off + mu.offset[k], false, false });
+            fext_.push_back(file_ext(w, dst + off + mu.offset[k], false, false));
         }
         rd->staged.push_back(u);
         fat_.push_back(off);
@@ -991,80 +1271,19 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
         /* The copies below move the same bytes from the windows to their destination, which
          * crosses the link either way: into the layer buffer when the unit is discarded at the
          * next layer (ssd_staging_bytes), into a hot-cache or host-pool slot when it stays
-         * (ssd_promoted_bytes and ssd_deposit_bytes, the kept-copy half of the split). */
-        if (e.hot) stats_.ssd_promoted_bytes += (uint64_t)e.bytes;
-        else if (e.deposit) stats_.ssd_deposit_bytes += (uint64_t)e.bytes;
-        else       stats_.ssd_staging_bytes += (uint64_t)e.bytes;
+         * (ssd_promoted_bytes and ssd_deposit_bytes, the kept-copy half of the split).
+         * A relaid weight's drive bytes are its planes and its link bytes its stored form. */
+        if (e.hot) stats_.ssd_promoted_bytes += (uint64_t)e.out;
+        else if (e.deposit) stats_.ssd_deposit_bytes += (uint64_t)e.out;
+        else       stats_.ssd_staging_bytes += (uint64_t)e.out;
     }
 
-    if (after) RAD_TRY(rad_event_wait(mover_, after));
-
-    const int64_t A = DirectFile::alignment();
-    const int64_t W = RAD_PLACE_FILE_WINDOW_BYTES;
-    struct Seg { int64_t fs = 0, fe = 0, ws = 0; };     /* file [fs, fe) read to window offset ws */
-    struct Cp  { int64_t wo = 0, bytes = 0; char* dst = nullptr; };
-    std::vector<Seg> segs;
-    std::vector<Cp>  cps;
-    size_t  i = 0;
-    int64_t piece = 0;                                  /* bytes of fext_[i] already placed */
-    while (i < fext_.size()) {
-        const int w = win_next_;
-        win_next_ = (win_next_ + 1) % n_windows_;
-        char* win = windows_ + (int64_t)w * W;
-        if (win_rec_[(size_t)w]) {
-            /* The window's copies from the round before must have left it. */
-            const auto t0 = std::chrono::steady_clock::now();
-            RAD_TRY(rad_event_sync(win_ev_[(size_t)w]));
-            stats_.ssd_wait_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                       std::chrono::steady_clock::now() - t0).count();
-            win_rec_[(size_t)w] = 0;
-        }
-
-        /* Pack the window: extend the current run while the next weight starts within the
-         * read-through gap of its end, start another run otherwise, and split a weight the window
-         * cannot finish across this window and the next. */
-        segs.clear();
-        cps.clear();
-        while (i < fext_.size()) {
-            const FileExt& e = fext_[i];
-            const int64_t fo = e.foff + piece, left = e.bytes - piece;
-            int64_t wo;
-            if (!segs.empty() && fo >= segs.back().fs && fo <= segs.back().fe + kReadThrough) {
-                wo = segs.back().ws + (fo - segs.back().fs);
-            } else {
-                const int64_t ws = segs.empty()
-                    ? 0 : segs.back().ws + align_up(segs.back().fe - segs.back().fs, A);
-                const int64_t fs = fo / A * A;
-                wo = ws + (fo - fs);
-                if (wo >= W) break;
-                segs.push_back(Seg{ fs, fs, ws });
-            }
-            const int64_t take = std::min(left, W - wo);
-            if (take <= 0) break;
-            Seg& s = segs.back();
-            s.fe = std::max(s.fe, fo + take);
-            cps.push_back(Cp{ wo, take, e.dst + piece });
-            piece += take;
-            if (piece == e.bytes) { ++i; piece = 0; }
-            if (take < left) break;                     /* the window is full */
-        }
-        if (cps.empty()) return RAD_E_STATE;            /* a window that takes nothing cannot end */
-
-        const auto t0 = std::chrono::steady_clock::now();
-        for (const Seg& s : segs) {
-            RAD_TRY(file_.read((uint64_t)s.fs, s.fe - s.fs, win + s.ws, W - s.ws));
-            ++stats_.ssd_preads;
-        }
-        stats_.ssd_read_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   std::chrono::steady_clock::now() - t0).count();
-        for (const Cp& c : cps) {
-            dev_page_invalidate(c.dst, c.bytes);
-            RAD_TRY(rad_memcpy_async(c.dst, win + c.wo, c.bytes, mover_));
-        }
-        RAD_TRY(rad_event_record(win_ev_[(size_t)w], mover_));
-        win_rec_[(size_t)w] = 1;
+    if (async) {
+        async->ext.swap(fext_);
+        fext_.clear();
+    } else {
+        RAD_TRY(run_windows(fext_, mover_, after, done));
     }
-    RAD_TRY(rad_event_record(done, mover_));
     /* The hot-cache admissions and deposits are copies like the staged units': their records
      * land behind them, so retire() finishes a move when its bytes are in its slot. */
     for (int32_t rec : frec_) RAD_TRY(rad_event_record(moves_[(size_t)rec].ev, mover_));
@@ -1074,6 +1293,195 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
     stats_.ssd_units += (uint64_t)((rd->staged.size() - staged0) + (rd->promoted.size() - promoted0));
     stats_.h2d_bytes += (uint64_t)(off - used0 + hot_bytes);
     return RAD_OK;
+}
+
+/* The windows' loop of stage_file_units over `ext` (sorted, counted), on stream `st`: see the
+ * comments inside for the packing, the relays and the pool. */
+int Mover::run_windows(std::vector<FileExt>& ext, RadStream st, RadEvent after, RadEvent done) {
+    wst_ = st;
+    struct Reset { RadStream& w; ~Reset() { w = nullptr; } } reset{ wst_ };
+    /* Split reads and relays (relay_split_) where the read is decode-sized: there the card waits
+     * on one or two experts' latency, which the split cuts (2.9 -> 2.6 ms an iq3_xxs DS41 expert,
+     * filetier_relay_test perf_), while a large read is a throughput the whole windows already
+     * pipeline, and the pieces' overhead costs it (10.9 -> 9.6 GB/s). */
+    int64_t total_in = 0;
+    for (const FileExt& e : ext) total_in += e.bytes;
+    const bool split = relay_split_ && total_in <= kSplitMax;
+    if (after) RAD_TRY(rad_event_wait(st, after));
+
+    const int64_t A = DirectFile::alignment();
+    const int64_t W = RAD_PLACE_FILE_WINDOW_BYTES;
+    struct Seg { int64_t fs = 0, fe = 0, ws = 0; };     /* file [fs, fe) read to window offset ws */
+    using Cp = FileCp;
+    std::vector<Seg> segs;
+    size_t  i = 0;
+    int64_t piece = 0;                                  /* bytes of ext[i] already placed */
+    /* The windows' loop, apart so that a failure part way waits for the relays it left on the
+     * pool (they read ext and the windows) before returning. */
+    const int rc = [&]() -> int {
+        while (i < ext.size()) {
+            const int w = win_next_;
+            win_next_ = (win_next_ + 1) % n_windows_;
+            char* win = windows_ + (int64_t)w * W;
+            /* Its relays from the round before (pool), then its copies, must have left it. */
+            if (win_relay_[(size_t)w]) RAD_TRY(finish_window(w));
+            if (win_rec_[(size_t)w]) {
+                /* The window's copies from the round before must have left it. */
+                const auto t0 = std::chrono::steady_clock::now();
+                RAD_TRY(rad_event_sync(win_ev_[(size_t)w]));
+                stats_.ssd_wait_ns += (uint64_t)std::chrono::duration_cast<
+                    std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+                win_rec_[(size_t)w] = 0;
+            }
+
+            /* Pack the window: extend the current run while the next weight starts within the
+             * read-through gap of its end, start another run otherwise, and split a weight the window
+             * cannot finish across this window and the next.
+             *
+             * A relaid weight is never split: its relayout reads every plane and writes the whole
+             * stored form, which takes the window's top (the outputs fill it downward from `top`), so
+             * the runs below must end, aligned, under them. One that does not fit what is left goes to
+             * the next window; the planner keeps every relaid weight within an empty one
+             * (weight_relaid_window_bytes). */
+            segs.clear();
+            std::vector<Cp>& cps = win_cps_[(size_t)w];
+            cps.clear();
+            int64_t top = W;
+            while (i < ext.size()) {
+                const FileExt& e = ext[i];
+                const int64_t fo = e.foff + piece, left = e.bytes - piece;
+                const bool run = !segs.empty() && fo >= segs.back().fs &&
+                                 fo <= segs.back().fe + kReadThrough;
+                const int64_t ws = run ? segs.back().ws : segs.empty()
+                    ? 0 : segs.back().ws + align_up(segs.back().fe - segs.back().fs, A);
+                const int64_t fs = run ? segs.back().fs : fo / A * A;
+                const int64_t wo = ws + (fo - fs);
+                if (e.relay) {
+                    const int64_t out_at = top - align_up(e.out, A);
+                    const int64_t end = ws + align_up(std::max(run ? segs.back().fe : fs,
+                                                               e.foff + e.bytes) - fs, A);
+                    if (end > out_at) {
+                        if (!cps.empty()) break;            /* the next window */
+                        RAD_ERR("file stager: '%s' needs %s of a read window to be relaid (its "
+                                "planes and its stored form), more than the %s window",
+                                e.relay->name.c_str(), humanb(end + align_up(e.out, A)).c_str(),
+                                humanb(W).c_str());
+                        return RAD_E_SCRATCH;
+                    }
+                    if (!run) segs.push_back(Seg{ fs, fs, ws });
+                    segs.back().fe = std::max(segs.back().fe, e.foff + e.bytes);
+                    top = out_at;
+                    cps.push_back(Cp{ wo, e.out, e.dst, &e, top });
+                    ++i;
+                    continue;
+                }
+                if (wo >= top) break;
+                if (!run) segs.push_back(Seg{ fs, fs, ws });
+                const int64_t take = std::min(left, top - wo);
+                Seg& s = segs.back();
+                s.fe = std::max(s.fe, fo + take);
+                cps.push_back(Cp{ wo, take, e.dst + piece });
+                piece += take;
+                if (piece == e.bytes) { ++i; piece = 0; }
+                if (take < left) break;                     /* the window is full */
+            }
+            if (cps.empty()) return RAD_E_STATE;            /* a window that takes nothing cannot end */
+
+            const auto t0 = std::chrono::steady_clock::now();
+            /* On the pool, a window's runs go out as reads of kReadPiece at once: one O_DIRECT
+             * read at a time runs the drive at queue depth one (~7 GB/s on the SN8100 for a
+             * 14 MB expert), several fill it. The pieces cover the run's bytes exactly, so the
+             * window holds what one read leaves there. */
+            int64_t run_bytes = 0;
+            for (const Seg& s : segs) run_bytes += s.fe - s.fs;
+            if (relay_pool_ && split && run_bytes > kReadPiece) {
+                const int rw = n_windows_;          /* the reads' slot */
+                for (const Seg& s : segs) {
+                    for (int64_t at = 0; at < s.fe - s.fs; at += kReadPiece) {
+                        RelayPool::Job j{ this, nullptr, nullptr, win + s.ws + at, rw };
+                        j.file = &file_;
+                        j.off = (uint64_t)(s.fs + at);
+                        j.len = std::min(kReadPiece, s.fe - s.fs - at);
+                        j.cap = W - s.ws - at;
+                        relay_pool_->submit(j);
+                    }
+                    ++stats_.ssd_preads;
+                }
+                uint64_t unused = 0;
+                RAD_TRY(relay_pool_->wait(rw, &unused));
+            } else {
+                for (const Seg& s : segs) {
+                    RAD_TRY(file_.read((uint64_t)s.fs, s.fe - s.fs, win + s.ws, W - s.ws));
+                    ++stats_.ssd_preads;
+                }
+            }
+            stats_.ssd_read_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now() - t0).count();
+            /* The relaid weights' stored forms, out of the planes just read, before any copy: the
+             * window's event then covers both halves, so neither is overwritten while a copy reads.
+             * On the pool, this thread goes on to the next window meanwhile (RelayPool), and the
+             * copies go out when the relays are done; inline, here and now. */
+            int n_relay = 0;
+            for (const Cp& c : cps)
+                if (c.relay) ++n_relay;
+            if (n_relay > 0 && relay_pool_) {
+                /* A weight whose rows relay apart (weight_relaid_by_rows) goes out as kRelayPiece
+                 * of stored rows a job, so one expert's relayout spreads over the pool. */
+                for (const Cp& c : cps) {
+                    if (!c.relay) continue;
+                    const WeightInfo& wi = *c.relay->relay;
+                    if (!split || !weight_relaid_by_rows(wi)) {
+                        relay_pool_->submit(RelayPool::Job{ this, c.relay, (const uint8_t*)win + c.wo,
+                                                            win + c.ro, w });
+                        continue;
+                    }
+                    const int64_t rows = wi.stored_shape[0], rb = wi.stored_shape[1];
+                    const int64_t per = std::max<int64_t>(1, kRelayPiece / std::max<int64_t>(rb, 1));
+                    for (int64_t r0 = 0; r0 < rows; r0 += per) {
+                        RelayPool::Job j{ this, c.relay, (const uint8_t*)win + c.wo, win + c.ro, w };
+                        j.r0 = r0;
+                        j.r1 = std::min(rows, r0 + per);
+                        relay_pool_->submit(j);
+                    }
+                }
+                stats_.ssd_relaid += (uint64_t)n_relay;
+                win_relay_[(size_t)w] = 1;
+                relay_fifo_.push_back(w);
+            } else {
+                uint64_t ns = 0;
+                for (const Cp& c : cps) {
+                    if (!c.relay) continue;
+                    ++stats_.ssd_relaid;
+                    const int st = relay_extent(*c.relay, (const uint8_t*)win + c.wo, win + c.ro, &ns);
+                    if (st < 0) { stats_.ssd_relay_ns += ns; return st; }
+                }
+                stats_.ssd_relay_ns += ns;
+                RAD_TRY(issue_window(w));
+            }
+            /* Windows whose relays have finished, oldest first, so their copies start now rather
+             * than when the window comes round again. */
+            while (!relay_fifo_.empty() && relay_pool_->idle(relay_fifo_.front()))
+                RAD_TRY(finish_window(relay_fifo_.front()));
+        }
+        while (!relay_fifo_.empty()) RAD_TRY(finish_window(relay_fifo_.front()));
+        return RAD_OK;
+    }();
+    if (rc < 0) {
+        abandon_relays();
+        return rc;
+    }
+    RAD_TRY(rad_event_record(done, st));
+    return RAD_OK;
+}
+
+int Mover::run_file_async(FileAsync& a, RadStream st) {
+    if (a.ext.empty()) {
+        if (a.done) RAD_TRY(rad_event_record(a.done, st));
+        return RAD_OK;
+    }
+    const int rc = run_windows(a.ext, st, a.after, a.done);
+    a.ext.clear();
+    return rc;
 }
 
 void Mover::release_slot(int32_t unit) {
@@ -2110,6 +2518,11 @@ std::string Mover::report() const {
                      "experts were not routed this pass\n",
                      (unsigned long long)stats_.ssd_skipped_units,
                      (double)stats_.ssd_skipped_bytes * gib);
+        if (stats_.ssd_relaid)
+            s += fmt("  file stager: %llu weights relaid on read (their kernel's layout is not "
+                     "the container's), %.2f s relaying on %d thread(s), %.2f s waiting on it\n",
+                     (unsigned long long)stats_.ssd_relaid, (double)stats_.ssd_relay_ns * 1e-9,
+                     relay_threads_, (double)stats_.ssd_relay_wait_ns * 1e-9);
     }
     return s;
 }

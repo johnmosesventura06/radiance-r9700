@@ -221,6 +221,28 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
     int32_t n_cold = ends ? end_n_cold_[l] : 0;
     int32_t routed = 0, resident = 0;
     int64_t miss = 0;
+    /* RADIANCE_ROUTE_TIERS: this credited step's off-card bitmap, and the previous ones. */
+    uint64_t* off_now = nullptr;
+    const uint64_t* off_prev = nullptr;
+    int32_t off_w = 0;
+    if (tally_on_) {
+        if (off_ring_.size() != (size_t)n_layer_) {
+            off_ring_.assign((size_t)n_layer_, {});
+            off_head_.assign((size_t)n_layer_, 0);
+            off_words_.assign((size_t)n_layer_, 0);
+        }
+        auto& ring = off_ring_[l];
+        if (ring.empty()) {
+            off_words_[l] = (n_ex_[l] + 63) / 64;
+            ring.assign((size_t)kOffRing * (size_t)off_words_[l], 0);
+        }
+        off_w = off_words_[l];
+        const int32_t h = off_head_[l];
+        off_prev = ring.data() + (size_t)h * (size_t)off_w;
+        off_head_[l] = (h + 1) % kOffRing;
+        off_now = ring.data() + (size_t)off_head_[l] * (size_t)off_w;
+        std::fill(off_now, off_now + off_w, 0);
+    }
     auto credit = [&](int32_t j) {
         const int32_t c = counts[j];
         const size_t q = (size_t)(lo + j);
@@ -229,6 +251,27 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
         h[j] = x;
         routed += routed_as_[q] != 0;
         resident += routed_as_[q] == 2;
+        if (tally_on_) {
+            RouteTally& t = tally_[layer >= tally_split_ ? 1 : 0];
+            ++t.distinct;
+            t.placements += c;
+            const int32_t u = unit_at_[q];
+            const Tier tr = u >= 0 ? tier_[(size_t)u] : Tier::VRAM;
+            if (tr == Tier::VRAM) ++t.vram;
+            else if (tr == Tier::HostPinned || tr == Tier::HostPageable) ++t.pool;
+            else ++t.file;
+            if (tr != Tier::VRAM && off_now && j < off_w * 64) {
+                const uint64_t bit = 1ull << (j & 63);
+                const int32_t wd = j >> 6;
+                if (off_prev[wd] & bit) ++t.pool_prev1;
+                bool any = false;
+                const auto& ring = off_ring_[l];
+                for (int r = 0; r < kOffRing && !any; ++r)
+                    if (ring[(size_t)r * (size_t)off_w + (size_t)wd] & bit) any = true;
+                if (any) ++t.pool_prev8;
+                off_now[wd] |= bit;
+            }
+        }
         miss += miss_bytes_[q];
         if (rank_as_[q] == 1) hot = std::max(hot, x);
         else if (rank_as_[q] == 2 && was <= cold && --n_cold <= 0) ends = false;
@@ -252,6 +295,7 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
         end_rebuild(l);
     }
 
+    if (tally_on_) ++tally_[layer >= tally_split_ ? 1 : 0].layers;
     stats_.routed += (uint64_t)routed * passes;
     stats_.routed_resident += (uint64_t)resident * passes;
     stats_.stream_bytes += (uint64_t)miss * passes;

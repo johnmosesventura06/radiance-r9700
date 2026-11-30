@@ -398,10 +398,13 @@ void Planner::build_units(const Program& prog, Plan* p) {
         mu.weights.push_back(w);
         mu.offset.push_back(at);
         mu.bytes = at + weight_bytes(wi);
+        /* A relaid weight is read and relaid inside one read window (input and stored form side
+         * by side, weight_relaid_window_bytes), so a weight that cannot fit one is not
+         * file-capable, however its kernel relayouts. */
         if (!in_.container ||
             !(weight_file_direct(wi, prog.ctx.world_size) ||
               (in_.file_relayout && weight_file_relaid(prog, wi, prog.ctx.world_size) &&
-               weight_bytes(wi) <= RAD_PLACE_FILE_WINDOW_BYTES)))
+               weight_relaid_window_bytes(wi, weight_bytes(wi)) <= RAD_PLACE_FILE_WINDOW_BYTES)))
             mu.file_direct = false;
         /* The drafter's own weights (the "mtp." namespace) run on every draft pass of every
          * decode step; the expert fill pins them in the host pool ahead of everything ranked. */

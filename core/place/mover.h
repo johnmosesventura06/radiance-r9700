@@ -39,7 +39,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -330,6 +332,16 @@ struct MoverConfig {
     /* Pinned staging buffers for file-tier reads, one class stride each; the count the planner
      * charged to --host-pool-mib. */
     int stage_slots = RAD_PLACE_FILE_STAGE_SLOTS;
+
+    /* Threads that relay the file stager's relaid weights (relayout on read, stage_file_units)
+     * while this thread reads the next window: 1 relays inline, as each window is read. 0 takes
+     * RADIANCE_FILE_RELAY_THREADS, else 8, capped at the host's physical cores less two, shared
+     * among the ranks (the program's world size). A positive value is taken as given (tests). */
+    int relay_threads = 0;
+    /* With a relay pool: split a window's preads into pieces read at once, and a relaid weight
+     * whose rows relay apart into row jobs (Mover::stage_file_units). 0 takes
+     * RADIANCE_FILE_RELAY_SPLIT (default on), 1 on, -1 off. */
+    int relay_split = 0;
 };
 
 /* ------------------------------------------------------------------ the loan */
@@ -387,6 +399,14 @@ struct MoverStats {
      * nulled again with the staged units). Counted per read: a later slice of the layer's rows
      * that reads some of them counts the rest again. */
     uint64_t ssd_skipped_units = 0, ssd_skipped_bytes = 0;
+    /* Relayout on read: file-tier weights whose stored form is not their container planes
+     * (weight_file_relaid), relaid in the read window on this thread after each pread, and the
+     * host time it took. It is spent between a window's reads and its copies, so it adds to the
+     * layer's read time one for one. */
+    uint64_t ssd_relaid = 0, ssd_relay_ns = 0;
+    /* With a relay pool: the time this thread waited for a window's relays to finish (to reuse the
+     * window, or at the end of a read), which is what relaying still costs the read. */
+    uint64_t ssd_relay_wait_ns = 0;
 };
 
 /* MoverStats as the mover counts it on its rank thread, readable from the HTTP thread (Relaxed,
@@ -398,7 +418,8 @@ struct MoverCounters {
                       staged_units, staged_bytes, stage_overflow, stage_copies, ssd_staging_bytes,
                       ssd_promotions, ssd_promoted_bytes, ssd_deposits, ssd_deposit_bytes,
                       pool_evictions, ssd_layers, ssd_units, ssd_read_bytes, ssd_preads,
-                      ssd_read_ns, ssd_wait_ns, ssd_skipped_units, ssd_skipped_bytes;
+                      ssd_read_ns, ssd_wait_ns, ssd_skipped_units, ssd_skipped_bytes,
+                      ssd_relaid, ssd_relay_ns, ssd_relay_wait_ns;
 
     MoverStats snapshot() const {
         MoverStats s;
@@ -438,6 +459,9 @@ struct MoverCounters {
         s.ssd_wait_ns        = ssd_wait_ns;
         s.ssd_skipped_units  = ssd_skipped_units;
         s.ssd_skipped_bytes  = ssd_skipped_bytes;
+        s.ssd_relaid         = ssd_relaid;
+        s.ssd_relay_ns       = ssd_relay_ns;
+        s.ssd_relay_wait_ns  = ssd_relay_wait_ns;
         return s;
     }
 };
@@ -647,9 +671,10 @@ public:
      */
     struct StageSpan { char* dst; int64_t cap; };
     int  stage_units(const std::vector<int32_t>& units, char* dst, int64_t cap, RadEvent after,
-                     RadEvent done, std::vector<int32_t>* staged);
+                     RadEvent done, std::vector<int32_t>* staged, RadStream on = nullptr);
     int  stage_units(const std::vector<int32_t>& units, const StageSpan* spans, int n_spans,
-                     RadEvent after, RadEvent done, std::vector<int32_t>* staged);
+                     RadEvent after, RadEvent done, std::vector<int32_t>* staged,
+                     RadStream on = nullptr);
     void unstage_units(const std::vector<int32_t>& staged);
     int64_t stage_need(const std::vector<int32_t>& units, int64_t* largest = nullptr) const;
 
@@ -694,17 +719,28 @@ public:
             copied = false;
         }
     };
+    /* `plain`: no hot-cache admission and no pool deposit (the buffer path only), so the read
+     * touches no move record. `async`: plan only (layout, publications, counters) into *async,
+     * whose reads and copies run_file_async makes later; needs `plain`. */
+    struct FileAsync;
     int   stage_file_units(const std::vector<int32_t>& units, char* dst, int64_t cap,
                            RadEvent after, RadEvent done, FileRead* rd,
                            const int32_t* ecnt = nullptr, int32_t n_expert = 0,
-                           const int32_t* protect = nullptr, int n_protect = 0);
+                           const int32_t* protect = nullptr, int n_protect = 0,
+                           bool plain = false, FileAsync* async = nullptr);
     char* file_buffer(int i) const {
         return (file_vram_ && (i == 0 || i == 1)) ? file_vram_ + i * file_buf_bytes_ : nullptr;
     }
     int64_t file_buffer_bytes() const { return file_vram_ ? file_buf_bytes_ : 0; }
+    /* The threads relaying file-tier reads (MoverConfig::relay_threads); 1 is inline. */
+    int     relay_threads() const { return relay_threads_; }
     /* Whether any of `units` is on the file tier now (no slab slot, no pool slot): a layer with
      * none has nothing to read, and its trigger skips the read and the drain it would cost. */
     bool  on_file_tier(const std::vector<int32_t>& units) const;
+    bool  on_file_tier(int32_t unit) const;
+    /* Where a unit's bytes are now, for the file stager's timing: 0 on the card (a slab slot or
+     * VRAM), 1 in host memory (read over the link), 2 on the file tier, -1 unknown. */
+    int   unit_place(int32_t unit) const;
     /* Whether `ecnt` (as stage_file_units takes it) routes any of `units`. */
     bool  routes_any(const std::vector<int32_t>& units, const int32_t* ecnt, int32_t n_expert) const;
     /* The units the file stager reads back when they are on the file tier: every routed unit the
@@ -880,13 +916,74 @@ private:
     /* stage_file_units' working lists, kept so a read allocates nothing once warm. A FileExt is
      * one weight's bytes: where they are in the container and where they go -- the layer
      * buffer, a hot-cache slot (`hot`, counted as ssd_promoted_bytes) or a pool slot
-     * (`deposit`, counted as ssd_deposit_bytes). */
+     * (`deposit`, counted as ssd_deposit_bytes).
+     *
+     * A relaid weight (`relay`, weight_file_relaid) is its planes' one container range instead:
+     * [foff, foff + bytes) is read whole into one window, the relayout writes its stored form,
+     * `out` bytes, into the same window's top, and the copy moves that. `out` is `bytes` for a
+     * weight read as it lies. */
+public:
     struct FileExt {
         int64_t foff = 0, bytes = 0;
         char*   dst = nullptr;
         bool    hot = false;
         bool    deposit = false;
+        const WeightInfo* relay = nullptr;
+        int64_t out = 0;
     };
+    /* A file read planned now and run later, off the issuing thread (stage_file_units' `async`,
+     * run_file_async): its extents, and the events its copies wait behind and record. */
+    struct FileAsync {
+        std::vector<FileExt> ext;
+        RadEvent after = nullptr, done = nullptr;
+    };
+    /* Runs `a` on stream `st`: the reads, relays and copies a synchronous stage_file_units runs
+     * after its plan, `done` recorded last. On another thread than the plan's, while the issuing
+     * thread makes no file read of its own (the windows are shared): the file stager waits for
+     * it before its next one. */
+    int   run_file_async(FileAsync& a, RadStream st);
+private:
+    /* weight `w`'s extent bound for `dst`, relaid or read as it lies. */
+    FileExt file_ext(const WeightInfo& w, char* dst, bool hot, bool deposit) const;
+    /* A relaid extent's stored form into `out`, from `in` holding its container range; adds the
+     * host time to *ns. Reads only the program, so the relay pool's threads call it too. */
+    int     relay_extent(const FileExt& e, const uint8_t* in, char* out, uint64_t* ns,
+                         int64_t r0 = 0, int64_t r1 = -1) const;
+
+    /* One copy out of a read window: `bytes` from window offset wo to dst; for a relaid extent,
+     * `relay` is read at wo and its stored form, written at ro, is what is copied. */
+    struct FileCp {
+        int64_t wo = 0, bytes = 0;
+        char*   dst = nullptr;
+        const FileExt* relay = nullptr;
+        int64_t ro = 0;
+    };
+    /* By window: its copy list, kept until the copies are issued, and whether its relays are on
+     * the pool. relay_fifo_ is the windows with relays out, oldest first. */
+    std::vector<std::vector<FileCp>> win_cps_;
+    std::vector<uint8_t>    win_relay_;
+    std::vector<int>        relay_fifo_;
+    /* Window `w`'s copies onto the mover's stream and its event behind them. */
+    int     issue_window(int w);
+    /* The windows' reads, relays and copies for `ext`, on stream `st` (wst_ while it runs). */
+    int     run_windows(std::vector<FileExt>& ext, RadStream st, RadEvent after, RadEvent done);
+    RadStream wst_ = nullptr;
+    /* Waits for window `w`'s relays on the pool, then issues its copies. */
+    int     finish_window(int w);
+    /* Waits for every window's relays, issuing nothing: a read that failed leaves them out, and
+     * they read fext_ and the windows. */
+    void    abandon_relays();
+    struct RelayPool;
+    struct RelayPoolFree { void operator()(RelayPool* p) const; };   /* mover.cpp: joins it */
+    std::unique_ptr<RelayPool, RelayPoolFree> relay_pool_;
+    int     relay_threads_ = 1;
+    bool    relay_split_ = true;
+    /* start_stage's input for a relaid weight: its planes' container range, read here and relaid
+     * into the staging slot. Pageable (the relayout reads it, no copy does), aligned for
+     * O_DIRECT, grown to the largest relaid weight staged. */
+    struct AlignedFree { void operator()(void* p) const { std::free(p); } };
+    std::unique_ptr<uint8_t, AlignedFree> relay_in_;
+    int64_t                 relay_in_bytes_ = 0;
     std::vector<FileExt>    fext_;
     std::vector<int64_t>    fat_;          /* the staged units' buffer offsets */
     std::vector<char*>      fbase_;        /* the hot-cache units' slot bases */

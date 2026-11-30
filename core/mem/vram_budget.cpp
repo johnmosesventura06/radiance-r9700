@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace rad {
 
@@ -56,6 +57,16 @@ int64_t vram_budget_rank_spare_mib(const Config& cfg, const std::vector<VramFact
     for (size_t i = 0; i < per_rank.size(); ++i)
         least = std::min(least, rank_room(cfg, per_rank[i], i));
     return std::max<int64_t>((rank_room(cfg, per_rank[rank], rank) - least) / kMiB, 0);
+}
+
+/* RADIANCE_STAGE_DISK_TIER=1: a prefill staging region for an expert share under its host-pool floor
+ * when the file tier takes the overflow (resolve, the staging region). Read once. */
+static bool stage_from_disk_tier() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_STAGE_DISK_TIER");
+        return e && e[0] == '1';
+    }();
+    return on;
 }
 
 /* The resolver. `log` is false for vram_budget_trial, whose split may never be used, so its
@@ -311,6 +322,17 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
             } else if (b.kv - 2 * one >= kv_one) {
                 b.stage = 2 * one;
                 b.kv   -= b.stage;
+            } else if (cfg.weights_disk_tier && 2 * one < b.experts && stage_from_disk_tier()) {
+                /* Under --weights-disk-tier the floor is soft: what neither the card nor the pool
+                 * holds is read from the container, so the region may come out of an expert share
+                 * already under it (RADIANCE_STAGE_DISK_TIER=1, default off). The region is the
+                 * arena's top, which smaller steps lend back to the slab when the plugin declares
+                 * levels (shape_probe_ok); without levels the stager never arms and the region
+                 * would sit idle, so leave the knob off there. */
+                b.stage = 2 * one;
+                b.experts -= b.stage;
+                stage_from_experts = true;
+                b.weights = b.statics + b.experts;
             }
         } else if (2 * one < b.experts) {
             b.stage    = 2 * one;

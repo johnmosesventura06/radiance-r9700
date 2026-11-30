@@ -588,10 +588,84 @@ inline const RadKernelInfo* weight_layout_kernel(const Program& prog, const Weig
  * for a resident weight: whole planes (no shard at a world above one, so each plane is one range
  * of the container), not widened, and a kernel that relayouts. */
 inline bool weight_file_relaid(const Program& prog, const WeightInfo& w, int world_size) {
-    if (w.identity || w.widen) return false;
+    if (w.identity || w.widen || w.narrow) return false;
     if (w.decl.shard != RAD_SHARD_NONE && world_size > 1) return false;
     const RadKernelInfo* ki = weight_layout_kernel(prog, w);
     return ki && ki->relayout;
+}
+
+/* Selected plane k's bytes as a layout hook reads them: sel_rows[k] rows of sel_cols[k] elements,
+ * each row starting on a byte (weight_planes' dense geometry). For a whole plane this is the
+ * container plane's size, which the load checks before it trusts file_plane_offset. */
+inline int64_t weight_plane_bytes(const WeightInfo& w, int k) {
+    return w.sel_rows[k] * rad_enc_row_bytes(w.enc.plane[w.sel[k]].dtype, w.sel_cols[k]);
+}
+
+/* A relaid weight's container input: the selected planes, which an entry lays one after another
+ * on RAD_ALIGN_SUB, so this bounds the one range [min file_plane_offset, max plane end) a file read
+ * covers. The planner prices a window with it before the load has set file_plane_offset. */
+inline int64_t weight_relaid_input_bytes(const WeightInfo& w) {
+    int64_t n = 0;
+    for (int k = 0; k < w.n_sel; ++k) n += (weight_plane_bytes(w, k) + RAD_ALIGN_SUB - 1) /
+                                           RAD_ALIGN_SUB * RAD_ALIGN_SUB;
+    return n;
+}
+
+/* What one file-tier read window must hold to relay `w` (Mover::stage_file_units): the input read
+ * whole, one alignment unit of head room for the O_DIRECT round-down of its first byte, and the
+ * stored form the relayout writes beside it, which the window's copy then reads. Neither half may
+ * be split across windows, since a relayout reads every plane and writes the whole weight. */
+inline int64_t weight_relaid_window_bytes(const WeightInfo& w, int64_t stored_bytes) {
+    const int64_t A = RAD_ALIGN_UNIT;
+    return A + (weight_relaid_input_bytes(w) + A - 1) / A * A + (stored_bytes + A - 1) / A * A;
+}
+
+/* Whether relaid weight `w`'s stored form is its rows' relayouts side by side, row r at r times
+ * the stored row: llama.cpp's native blocks ("ggml_<type>", libref's and libr4d's layout), where
+ * each row is packed from its own row of every per-row plane, and every such plane has one row a
+ * weight row. Then any row range can be relaid on its own (weight_relayout_planes's r0, r1). */
+inline bool weight_relaid_by_rows(const WeightInfo& w) {
+    if (w.layout_tag.rfind("ggml_", 0) != 0 || w.stored_rank != 2 || w.stored_shape[0] <= 0)
+        return false;
+    for (int k = 0; k < w.n_sel; ++k) {
+        const RadEncPlane& p = w.enc.plane[w.sel[k]];
+        if (p.kind == RAD_PLANE_TABLE || (p.block[0] == 0 && p.block[1] == 0)) continue;
+        if (p.block[0] != 1 || w.sel_rows[k] != w.stored_shape[0]) return false;
+    }
+    return w.stored_bytes == w.stored_shape[0] * w.stored_shape[1];
+}
+
+/* The stored form of relaid weight `w` from its selected planes, `src[k]` holding plane k densely
+ * (weight_planes' geometry), into `dst`: the resolved kernel's relayout hook at the geometry that
+ * declared the layout, exactly the call the loader makes for a resident copy (RelayoutPool::run in
+ * engine_bringup.cpp), so a file-tier read lands the same bytes. Host code; the hooks are. */
+inline int weight_relayout_planes(const Program& prog, const WeightInfo& w,
+                                  const uint8_t* const* src, void* dst, int64_t dst_bytes,
+                                  int64_t r0 = 0, int64_t r1 = -1) {
+    if (!weight_layout_kernel(prog, w)) return RAD_E_UNSUPPORTED;
+    const Resolved& r =
+        prog.ops[(size_t)w.lay_op].bands[(size_t)w.lay_band].dom[w.lay_dom];
+    if (!r.row->info->relayout) return RAD_E_UNSUPPORTED;
+    RadTensor pt[RAD_ENC_MAX_PLANES];
+    weight_planes(w, pt);
+    for (int k = 0; k < w.n_sel; ++k) pt[k].data = const_cast<uint8_t*>(src[k]);
+    /* Rows [r0, r1) alone (weight_relaid_by_rows): each per-row plane's rows from r0, the shared
+     * planes whole, into the stored rows from r0. */
+    if (r1 >= 0) {
+        if (!weight_relaid_by_rows(w) || r0 < 0 || r1 > w.stored_shape[0] || r1 <= r0)
+            return RAD_E_INVAL;
+        for (int k = 0; k < w.n_sel; ++k) {
+            const RadEncPlane& p = w.enc.plane[w.sel[k]];
+            if (p.kind == RAD_PLANE_TABLE || (p.block[0] == 0 && p.block[1] == 0)) continue;
+            pt[k].data = const_cast<uint8_t*>(src[k]) + r0 * rad_enc_row_bytes(p.dtype, w.sel_cols[k]);
+            pt[k].shape[0] = r1 - r0;
+        }
+        const int64_t rb = w.stored_shape[1];
+        return r.row->info->relayout(r.geom.params(), r.geom.n_params(), w.lay_operand, &w.enc,
+                                     w.sel, pt, w.n_sel, (uint8_t*)dst + r0 * rb, (r1 - r0) * rb);
+    }
+    return r.row->info->relayout(r.geom.params(), r.geom.n_params(), w.lay_operand, &w.enc, w.sel,
+                                 pt, w.n_sel, dst, dst_bytes);
 }
 
 /* ================================================================== requests */
@@ -1103,6 +1177,16 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
+    /* The durable disk tier under host memory (core/mem/kvdisk.h): every entry the host tier
+     * copies, and every snapshot a finished turn keeps, is also written to fixed slots in
+     * `<dir>/<served model name>/`, journalled, and found again after a restart. Off unless both
+     * the directory and a size are given; needs --prefix-cache-mib (the host tier stages every
+     * disk read and write). Holds conversation content unencrypted. */
+    std::string prefix_cache_disk_dir;
+    int64_t prefix_cache_disk_gib = 0;        /* total size, fallocated; 0 is off */
+    int64_t prefix_cache_disk_ckpt_gib = -1;  /* the snapshots' share; -1 is 35% of the total */
+    int64_t prefix_cache_disk_ttl = 0;        /* seconds unused before the disk forgets; 0: capacity only */
+    int64_t prefix_cache_disk_keep_free_gib = 100;   /* the tier does not open if it would leave less free */
 
     /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer
      * and lends the rest to the expert plane at addresses it already owns (core/mem/kv.h). The
@@ -1434,6 +1518,11 @@ struct Config {
      * beside a trunk that already fills the card. `auto` (the default) leaves them to the
      * strategy. */
     std::string draft_expert_placement = "auto";
+    /* --draft-confidence FILE: a block drafter's confidence head folded for the host
+     * (DeepSeek-V4.1 DSpark: the hidden half of mtp.N.confidence_head.proj and its Markov half per
+     * predecessor token, as notes/make-dspark-conf.py writes it). Each step then verifies the drafts
+     * whose calibrated chance pays for their rows (sched/draft_conf.h). Empty: off. */
+    std::string draft_conf_file;
     bool    draft_expert_placement_given = false;
     /* --live: the live view (spec §16). Off by default like everything else in that section. */
     bool    live_view = false;

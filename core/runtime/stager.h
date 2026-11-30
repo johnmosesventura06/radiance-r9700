@@ -7,13 +7,22 @@
  * told it changed.
  *
  * A pass the stager arms for is issued live, never recorded or replayed from a tape: a tape
- * replays only packets, not the host work (copies, publishes) between them.
+ * replays only packets, not the host work (copies, publishes) between them -- unless the stager
+ * says the pass may be (tape_ok): then its hooks run only at the ops it names (wants, wants_after),
+ * as host steps of the tape (Ctx::kTapeStage), live at the recording and again at every play, and
+ * every other op of the pass is played without them.
  */
 #pragma once
 #include "../rad_core.h"
 #include "rad_device.h"
 
 namespace rad {
+
+/* A routed layer's predicted experts (rad_route_ahead), as the context holds them. */
+struct RouteAheadInfo {
+    const int32_t* ids = nullptr;   /* device, [rows_cap, k] model expert ids, best first */
+    int64_t rows_cap = 0, k = 0, base = 0, n_local = 0;
+};
 
 class OpStager {
 public:
@@ -35,6 +44,19 @@ public:
      * may publish weights for a later pass it expects to arm for, which that pass's begin_pass
      * keeps or gives back. */
     virtual int end_pass(RadStream s) = 0;
+
+    /* The armed pass may be recorded and played (see above): its hooks do nothing at the ops
+     * wants / wants_after turn down, and what they do at the others depends only on state the
+     * stager carries itself (counts it reads, the mover's residency), never on the pass's issue.
+     * The answers must be the same at the recording and at every play of the pass's key. */
+    virtual bool tape_ok() const { return false; }
+    virtual bool wants(rad_op) const { return true; }
+    virtual bool wants_after(rad_op) const { return true; }
+
+    /* rad_stage_mark: `layer`'s routing is on stream `s`, and its first expert op comes after more
+     * work. A stager may start its drain of that routing here (an ordering hint; the same counts
+     * are read). Its answer must depend only on state it carries, as tape_ok's hooks do. */
+    virtual int mark(int /*layer*/, RadStream /*s*/) { return RAD_OK; }
 };
 
 /* Two stagers on one pass, each called only on the passes it armed for, so a stager whose
@@ -68,6 +90,11 @@ public:
             if (on_[i]) { const int rc = s_[i]->after_op(h, s); if (rc < 0) return rc; }
         return RAD_OK;
     }
+    int mark(int layer, RadStream s) override {
+        for (int i = 0; i < 2; ++i)
+            if (on_[i]) { const int rc = s_[i]->mark(layer, s); if (rc < 0) return rc; }
+        return RAD_OK;
+    }
     int end_pass(RadStream s) override {
         int rc = RAD_OK;
         for (int i = 0; i < 2; ++i) {
@@ -77,6 +104,26 @@ public:
             on_[i] = false;
         }
         return rc;
+    }
+
+    bool tape_ok() const override {
+        bool any = false;
+        for (int i = 0; i < 2; ++i) {
+            if (!on_[i]) continue;
+            if (!s_[i]->tape_ok()) return false;
+            any = true;
+        }
+        return any;
+    }
+    bool wants(rad_op h) const override {
+        for (int i = 0; i < 2; ++i)
+            if (on_[i] && s_[i]->wants(h)) return true;
+        return false;
+    }
+    bool wants_after(rad_op h) const override {
+        for (int i = 0; i < 2; ++i)
+            if (on_[i] && s_[i]->wants_after(h)) return true;
+        return false;
     }
 
 private:

@@ -298,7 +298,9 @@ struct PlannerInput {
     bool                  host_backend = false;
     /* The file tier relayouts a weight on every read when its kernel has a relayout
      * (weight_file_relaid), so such a unit may go there too, not only one stored as it is read.
-     * The engine's mover does; a caller whose mover has no relayout leaves it false. */
+     * The engine's mover does (Mover::stage_file_units and start_stage relay each read through
+     * weight_relayout_planes), for a weight whose input and stored form fit one read window
+     * together; a caller whose mover has no relayout leaves it false. */
     bool                  file_relayout = false;
 };
 

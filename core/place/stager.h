@@ -86,8 +86,13 @@
 #include "mover.h"
 #include "planner.h"
 
+#include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <map>
+#include <mutex>
+#include <thread>
+#include <string>
 #include <vector>
 
 namespace rad {
@@ -272,7 +277,86 @@ private:
  * units, not only the plan's file-tier ones, and tells the mover so (Mover::cover_file_units); a
  * trigger whose layer has nothing on the file tier skips the read and its drain. Where covering
  * them would interleave two layers' spans, only the plan's file-tier units are covered, and the
- * mover relabels none of the others. */
+ * mover relabels none of the others.
+ *
+ * ---- predicted next-layer prefetch (RADIANCE_FILE_PREFETCH) -------------------------------------
+ *
+ * Off by default. A counted (decode-sized) layer's read waits on its own router: the card drains
+ * up to it, then idles while the drive reads. With prefetch on, layer L's trigger also predicts
+ * which of layer L+1's experts its rows will route, and once L's expert ops are issued -- at the
+ * first op after L's last expert op, while the card computes L and L+1's attention -- reads the
+ * predicted file-tier experts of L+1 into the other buffer, as a read with those counts (every
+ * other unit of L+1 published at the zero region, as a skipped one). L+1's trigger then takes its
+ * real counts as before and reads only what they route that the prediction left out (top_up's
+ * read), so a hit costs no read on the critical path and a miss costs the read it always did. Which
+ * experts are computed never changes: every expert L+1 routes is read before its ops, a predicted
+ * one that is not routed is read for nothing, and output is bit-identical to prefetch off.
+ *
+ * The predictor (FilePrefetch::predictor), each topped up by `margin` experts of L+1 most recently
+ * routed and not already predicted:
+ *   router  L+1's experts as its own router ranks them on L's router input (rad_route_ahead, the
+ *           architecture's router-ahead ops; deepseek41 under RADIANCE_ROUTE_AHEAD=1), copied back
+ *           behind L's counts on the same stream before the one drain L's trigger already does;
+ *           the top top_k + margin of each row. With no such source, `recent`.
+ *   recent  the experts L+1 routed in the last pass that reached it (decode reuses experts from
+ *           token to token).
+ *   same    L's own routed expert ids taken as L+1's (the plain fallback the task asked for; expert
+ *           numbering is per layer, so expect little).
+ * The buffer used is the one layer L-1 released at L's trigger, so prefetch costs no VRAM. */
+struct FilePrefetch {
+    enum Predictor { Router = 0, Recent = 1, Same = 2 };
+    bool      on = false;
+    Predictor predictor = Router;
+    int       margin = 2;
+    /* Pool staging: at the same point, the next layer's predicted experts that sit in the pinned
+     * host pool are copied into the same buffer and published there, so its GEMMs read them from
+     * VRAM instead of across the link; the rest stay zero-copy. Router predictions only (the
+     * `router` predictor's source), each row's top top_k + stage_margin. The buffer is the file
+     * stager's other one, so it costs no VRAM beyond what the plan already charged for the file
+     * tier: the copies take the room the layer's trigger read cannot need -- a counted read takes
+     * at most the pass's rows times top_k units -- and a trigger with no counts (a whole read)
+     * gives that room back first. */
+    bool      stage_pool = false;
+    int       stage_margin = 2;
+    /* Per-layer gating: a layer whose staged and prefetched units were used less than this share
+     * (percent, over at least kGateMin units) is not predicted for, but on every kGateProbe-th
+     * pass, which keeps measuring it. 0: every layer. */
+    int       min_hit = 30;
+    static constexpr int64_t kGateMin = 64, kGateProbe = 32;
+    /* Off the issuing thread (RADIANCE_FILE_PREFETCH_ASYNC, default 1): the disk prefetch's
+     * preads, relays and copies run on the stager's I/O thread and stream, and the next layer's
+     * trigger waits for them; pool staging's copies go on a stream of their own and are dropped
+     * (the GEMMs read the pool) when they have not landed by the trigger. 0: both as the issuing
+     * thread's work on the mover's stream, as before. */
+    bool      async = true;
+    /* Asynchronous staging whose copies have not landed by the trigger: dropped (the default;
+     * RADIANCE_FILE_STAGE_DROP=1), or waited for (0). */
+    bool      drop_late = true;
+    /* RADIANCE_FILE_PREFETCH (0/1), RADIANCE_FILE_PREFETCH_MARGIN (default 2),
+     * RADIANCE_FILE_PREFETCH_PREDICTOR (router|recent|same), RADIANCE_FILE_STAGE_POOL (0/1),
+     * RADIANCE_FILE_STAGE_MARGIN (default 2) and RADIANCE_FILE_PREFETCH_MIN_HIT (default 30). */
+    static FilePrefetch from_env();
+    bool active() const { return on || stage_pool; }
+};
+
+/* What prefetch did, in units (an expert's gate_up and down) and their bytes. `predicted`: units
+ * of the next layer predicted while on the file tier; `prefetched`: read ahead (into the buffer,
+ * the hot cache or the pool); `hits`: prefetched and then routed; `wasted`: prefetched and not
+ * routed. `sync`: counted reads at a layer's trigger, the routed units no prefetch covered (with
+ * prefetch off, every routed file-tier unit). */
+struct FilePrefetchStats {
+    uint64_t predicted = 0, prefetched = 0, prefetched_bytes = 0, hits = 0, hit_bytes = 0;
+    uint64_t wasted = 0, wasted_bytes = 0, sync = 0, sync_bytes = 0, layers = 0;
+    /* Pool staging: pooled units copied ahead, those then routed (read from VRAM) and not;
+     * `pool_left` the routed pooled units that were not staged (still read over the link). */
+    uint64_t pool_staged = 0, pool_staged_bytes = 0, pool_hits = 0, pool_wasted = 0;
+    uint64_t pool_left = 0, gated = 0;
+    /* Pool staging dropped at a trigger because its copies had not landed; and the trigger's
+     * host wait for the I/O thread's prefetch (ns). */
+    uint64_t pool_dropped = 0, io_wait_ns = 0;
+    std::string report() const;
+};
+
 class FileStager final : public OpStager {
 public:
     ~FileStager() override;
@@ -283,6 +367,9 @@ public:
      * stager's trigger, or null when it has none (the layer has not reported yet) -- the stager
      * then reads the whole layer. Null `routes` reads whole layers. */
     using RouteCounts = const int32_t* (*)(void* ud, int32_t layer, int64_t* n_expert);
+    /* The `router` predictor's source: `layer`'s predicted experts (RouteAheadInfo, written on
+     * the compute stream before the PREVIOUS routed layer's trigger), false when it has none. */
+    using RoutePredict = bool (*)(void* ud, int32_t layer, RouteAheadInfo* out);
 
     /* Binds the routed layers with file-tier units and the ops that read them, over the mover's
      * two file buffers. Leaves enabled() false when no routed unit is on the file tier. Refuses a
@@ -290,6 +377,11 @@ public:
      * no other address to fall back on. */
     int init(const Program& prog, const Plan& plan, Mover* mover,
              RouteCounts routes = nullptr, void* routes_ud = nullptr);
+    /* Prefetch, after init; `predict` may be null (the `router` predictor falls back). Needs a
+     * routing source: without counts every layer is read whole and ahead anyway. */
+    void set_prefetch(const FilePrefetch& pf, RoutePredict predict = nullptr, void* ud = nullptr);
+    const FilePrefetch&      prefetch() const { return pf_; }
+    const FilePrefetchStats& prefetch_stats() const { return pfs_; }
 
     bool    enabled() const { return !layers_.empty(); }
     size_t  n_layers() const { return layers_.size(); }
@@ -303,11 +395,68 @@ public:
 
     bool begin_pass(const RadBatch* b) override;
     int  before_op(rad_op h, RadStream s, bool* resync) override;
+    int  after_op(rad_op h, RadStream s) override;
     int  end_pass(RadStream s) override;
+    /* Early drain (rad_stage_mark): a counted layer's counts (and the next layer's router-ahead
+     * ids) are copied back here, behind its routing, with an event; its trigger then waits on
+     * that event instead of the whole stream, so the work issued in between (the shared expert)
+     * runs while this thread wakes. The same counts, so the same reads. */
+    int  mark(int layer, RadStream s) override;
+
+    /* Recorded passes (RADIANCE_FILE_TAPE, on by default; 0 issues every armed pass live). A
+     * counted pass -- every routed layer read by its own counts at its trigger -- does its work
+     * only at a layer's first op (the trigger), at the op after a layer's last (the prefetch
+     * point, with prefetch on), at a layer's last (timing), and at the pass's first op; the reads
+     * depend on the counts copied back there and the mover's residency, not on the issue, so the
+     * pass may be played from a tape with those hooks as its host steps. A pass that reads a
+     * layer whole (whole_rows, or no counts) is issued live. */
+    bool tape_ok() const override;
+    bool wants(rad_op h) const override;
+    bool wants_after(rad_op h) const override;
+    void set_tape(bool on) { tape_ = on; }
+
+    /* RADIANCE_FILE_TIMING=N: every N counted passes, log where a counted (decode) pass's time
+     * went, per pass: the host's drains and reads at the layers' triggers, and on the card (event
+     * timestamps around each layer's expert ops) the gap from the router to the experts, the
+     * experts, and the rest, with the routed experts by where they were. Off (0) by default;
+     * on, it records three card events a routed layer and reads them back behind the next
+     * trigger's drain, which it already waits on. `tag` names the rank in the log. */
+    void set_timing(int every, int tag);
 
 private:
     using Layer = StagedLayer;
     int64_t              waits_ = 0;
+    bool                 tape_ = true;
+    bool                 tape_pass_ = false;   /* begin_pass: this pass may be played */
+    std::vector<uint8_t> want_;          /* by op: 1 a trigger, 2 a prefetch point, 4 a last op */
+    /* ---- RADIANCE_FILE_TIMING */
+    struct Timing {
+        int64_t passes = 0, layers = 0, syncs = 0;
+        int64_t wall_ns = 0, sync_ns = 0, stage_ns = 0, pass_ns = 0;
+        double  gap_ms = 0, moe_ms = 0, other_ms = 0;
+        int64_t n_gap = 0, n_other = 0, n_wall = 0;
+        int64_t routed[3] = { 0, 0, 0 };   /* card, host memory, file tier (read this pass) */
+        MoverStats m0{};
+    };
+    int                  tm_every_ = 0, tm_tag_ = 0;
+    Timing               tm_;
+    bool                 tm_pass_ = false;          /* this pass is timed (counted) */
+    int64_t              tm_t0_ = 0, tm_last_begin_ = 0;
+    std::vector<RadEvent> ev_r_, ev_m_, ev_e_;     /* by layer: router done, experts start, end */
+    std::vector<uint8_t> ev_set_;                   /* by layer: bit 1 r, 2 m, 4 e recorded */
+    void tm_resolve(int32_t li);                    /* after a drain: layer li-1's card times */
+    void tm_report();
+    /* RADIANCE_FILE_TIMING_LAYERS=<prefix>: under RADIANCE_FILE_TIMING, one CSV line a counted
+     * layer to <prefix>.rank<N>.csv (cross-rank skew: both ranks are threads of one process, so
+     * the host steady-clock stamps line the ranks up). By layer: the drain's return, the time in
+     * it and in staging, the routed units by place, and once the next drain resolves them, the
+     * card's router->experts gap, experts and the rest before the next router. */
+    struct LayerRow {
+        int64_t drain_end = 0, sync_ns = 0, stage_ns = 0;
+        int32_t routed[3] = { 0, 0, 0 };
+    };
+    std::vector<LayerRow> tl_;
+    std::FILE*           tl_f_ = nullptr;
     std::vector<Layer>   layers_;      /* the routed layers the stager covers, in first-op order */
     std::vector<int32_t> first_of_;    /* by op: the layer whose first op it is, or -1 */
 
@@ -338,12 +487,98 @@ private:
     int64_t  whole_rows_ = 0;
     bool     whole_ = false;                 /* this pass reads every layer whole (whole_rows) */
 
+    /* ---- prefetch (see "predicted next-layer prefetch") */
+    FilePrefetch         pf_;
+    FilePrefetchStats    pfs_;
+    RoutePredict         predict_ = nullptr;
+    void*                predict_ud_ = nullptr;
+    const Plan*          plan_ = nullptr;
+    int32_t*             pred_scratch_ = nullptr;   /* pinned: predicted ids, same drain */
+    static constexpr int64_t kPredCap = 64 * 32;    /* ids it holds: 64 rows of up to 32 */
+    bool                 pred_ready_ = false;       /* pred_scratch_ holds the next layer's */
+    RouteAheadInfo       pred_{};                    /* ...as its source described them */
+    int64_t              pred_rows_ = 0;            /* ...for this many rows */
+    int64_t              pass_rows_ = 0, top_k_ = 0;
+    /* Router-ahead's hit rate (RADIANCE_FILE_TIMING with a predict source): by layer, routed
+     * local experts, and for margins 0, 2, 4 the predicted ones and those routed. */
+    std::vector<int64_t> ah_routed_, ah_hit_[3], ah_pred_[3];
+    std::vector<uint8_t> ah_set_[3];
+    int32_t              ah_for_ = -1;              /* the layer ah_set_ predicts */
+    bool measuring() const { return predict_ && tm_every_ > 0; }
+    void ah_build(int32_t li);                        /* from pred_scratch_, for layer li */
+    void ah_score(int32_t li, const int32_t* ecnt, int32_t n);
+    int32_t              pf_next_ = -1;             /* the layer to prefetch, once cur_ is issued */
+    /* A whole layer's read ahead, held until the current layer's expert ops are issued (the first
+     * op past its last), so the card computes them while this thread reads the next layer; read at
+     * its own trigger instead when no op comes between. RADIANCE_FILE_WHOLE_LATE=0 reads it at the
+     * current layer's trigger, before its expert ops are issued (the card idles for the read). */
+    int32_t              whole_next_ = -1;
+    bool                 whole_late_ = true;
+    std::vector<int32_t> pf_cnt_;                   /* its predicted counts (1 = predicted) */
+    bool                 pf_held_[2] = { false, false };   /* the buffer holds a prefetch */
+    std::vector<int32_t> pf_units_[2];              /* ...and the units it read ahead */
+    std::vector<int32_t> pf_pool_[2];               /* ...and the pooled units it staged */
+    bool                 pf_read_[2] = { false, false };   /* ...with a file read */
+    int64_t              pool_off_[2] = { 0, 0 };   /* ...where its pooled copies start */
+    /* Recorded on the compute stream at the prefetch point, behind the current layer's expert
+     * ops: the read-ahead's copies wait on it, so they cross the link under the next layer's
+     * attention rather than beside the current layer's zero-copy reads. */
+    RadEvent             mark_[2] = { nullptr, nullptr };
+    /* ---- the asynchronous read-ahead (FilePrefetch::async) */
+    Mover::FileAsync     fa_[2];
+    RadEvent             io_ev_[2] = { nullptr, nullptr };     /* behind fa_[b]'s copies */
+    RadEvent             st_ev_[2] = { nullptr, nullptr };     /* behind b's pool staging */
+    bool                 io_held_[2] = { false, false };       /* fa_[b] went to the thread */
+    bool                 st_held_[2] = { false, false };       /* st_ev_[b] covers copies */
+    bool                 st_dropped_[2] = { false, false };    /* ...not waited on yet */
+    RadStream            io_stream_ = nullptr, st_stream_ = nullptr;
+    int                  dev_ = 0;
+    std::thread          io_thr_;
+    std::mutex           io_mu_;
+    std::condition_variable io_cv_;
+    int                  io_job_ = -1;                         /* the buffer queued, or -1 */
+    bool                 io_busy_ = false, io_stop_ = false;
+    int                  io_rc_[2] = { 0, 0 };
+    void io_serve();
+    int  io_wait(int b);                     /* waits for buffer b's read-ahead to finish */
+    void io_drain();                         /* ...for any */
+    int  async_ready(int b, RadStream s, bool* resync);   /* at b's trigger */
+    std::vector<uint8_t> pool_cnt_;                 /* pf_next_'s predicted pooled experts */
+    /* By covered layer: every routed unit of the layer (a layer's `units` are only the ones the
+     * stager reads from the drive), which pool staging picks the pooled ones from. */
+    std::vector<std::vector<int32_t>> all_units_;
+    std::vector<int64_t> lyr_pred_, lyr_hit_;       /* by layer: units read ahead, those used */
+    const int32_t*       last_ecnt_ = nullptr;      /* the counts the last trigger read with */
+    int32_t              last_n_ = 0;
+    int64_t              pass_no_ = 0;
+    std::vector<std::vector<int64_t>> seen_;        /* by layer, by expert: last pass it routed */
+    /* Note layer li's real counts in the history, and count the routed file-tier units of
+     * `cand` (the read about to happen) as read at the trigger; settle buffer b's prefetch. */
+    void note_counts(int32_t li, const int32_t* ecnt, int32_t n, const std::vector<int32_t>& cand);
+    void settle(int32_t b, const int32_t* ecnt, int32_t n, bool reached = true);
+    bool gated(int32_t li) const;
+    int  take_prefetched(int32_t li, RadStream s, bool* resync);
+    /* Layer li's predicted counts from layer cur's real ones (`ecnt`), into pf_cnt_. */
+    void predict(int32_t li, const int32_t* ecnt, int32_t n);
+    int  prefetch_now(RadStream s, bool* resync);
+    int64_t unit_bytes(int32_t u) const;
+
     bool will_issue(int32_t li) const;
     /* Whether layer `li` is read with counts, at its own trigger; otherwise it is read whole,
      * and may be read ahead. */
     bool counted(int32_t li) const;
     /* The counts of the rows about to run, copied back behind the router on `s`, or null. */
-    int  counts(int32_t li, RadStream s, const int32_t** ecnt, int32_t* n_expert);
+    int  counts(int32_t li, RadStream s, const int32_t** ecnt, int32_t* n_expert,
+                bool with_pred = false);
+    /* The early drain's copy (mark): the layer it is for (-1 none), its count, the event behind
+     * its copies, and the router-ahead ids copied with it. */
+    RadEvent             early_ev_ = nullptr;
+    bool                 early_bad_ = false;
+    int32_t              early_li_ = -1, early_n_ = 0;
+    bool                 early_pred_ = false, early_tm_ = false;
+    RouteAheadInfo       early_ra_{};
+    int64_t              early_rows_ = 0;
+    uint64_t             early_marks_ = 0, early_used_ = 0;
     int  start(int32_t li, RadStream s, bool* resync);
     int  top_up(int32_t li, RadStream s, bool* resync);
     int  wait(int32_t b, RadStream s);

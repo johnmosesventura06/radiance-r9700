@@ -123,6 +123,14 @@ struct LinkStat {
      * stayed in a pool slot; evictions relabel a cold pool unit -- native or deposited -- back
      * to the file tier, copyless (pool_*: the pool's ledger, not SSD traffic). */
     int64_t ssd_deposits = 0, ssd_deposit_bytes = 0, pool_evictions = 0;
+    /* The file stager's predicted next-layer prefetch (core/place/stager.h FilePrefetchStats),
+     * summed over the ranks: units (an expert's weights) and bytes. `sync_*` is what a layer's
+     * trigger still read with the card waiting. */
+    struct FilePrefetch {
+        bool    on = false;
+        int64_t predicted = 0, prefetched = 0, prefetch_bytes = 0, hits = 0, hit_bytes = 0;
+        int64_t wasted = 0, wasted_bytes = 0, sync_units = 0, sync_bytes = 0;
+    } pf;
     /* The MoE GEMM reading a routed expert that was not resident: the traffic promotions aim to
      * remove. */
     int64_t stream_bytes = 0;

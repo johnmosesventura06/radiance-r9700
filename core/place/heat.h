@@ -280,6 +280,22 @@ public:
     /* A snapshot by value: the counters are atomics read while the dispatch thread writes them.
      * Engine-internal decisions must use the individual counters (`warm`), not a snapshot. */
     HeatStats stats() const { return stats_.snapshot(); }
+    /* RADIANCE_ROUTE_TIERS: per credited histogram, the distinct experts a layer routed,
+     * its placements (rows x top_k on this rank's experts) and where the distinct ones lay, split at
+     * layer `split` (the trunk below, a draft head's stages at and above). Taken and reset by the
+     * engine once a dispatch. Off: observe() pays one branch. */
+    struct RouteTally {
+        int64_t layers = 0, distinct = 0, placements = 0, vram = 0, pool = 0, file = 0;
+        /* Off-card routed experts that the same layer also routed off the card in the previous
+         * credited step (prev1) or any of the previous 8 (prev8): the ceiling of a prefetch that
+         * stages "what this layer read from the host lately" ahead of a verify. */
+        int64_t pool_prev1 = 0, pool_prev8 = 0;
+    };
+    void set_route_tally(int32_t split) { tally_on_ = true; tally_split_ = split; }
+    bool route_tally_on() const { return tally_on_; }
+    void take_route_tally(RouteTally* trunk, RouteTally* draft) {
+        *trunk = tally_[0]; *draft = tally_[1]; tally_[0] = tally_[1] = RouteTally{};
+    }
 
     /* Exit banner, ending with the per-layer resident counts, which show whether every layer kept
      * its share of slots. */
@@ -290,6 +306,14 @@ private:
     bool       enabled_ = false;
     int32_t    n_layer_ = 0;
     HeatCounters stats_;
+    bool       tally_on_ = false;
+    int32_t    tally_split_ = 0;
+    RouteTally tally_[2];
+    /* Per layer, a ring of the last 8 credited steps' off-card routed positions (bitmaps over
+     * the layer's positions, 64 a word) and the ring's head. */
+    enum { kOffRing = 9 };   /* this step + the previous 8 */
+    std::vector<std::vector<uint64_t>> off_ring_;   /* [layer] -> kOffRing * words */
+    std::vector<int32_t> off_head_, off_words_;
 
     /* Heat by position, not by unit. Each layer owns a run of positions whose front is indexed by
      * expert: expert e of layer l is at slot_lo_[l] + e, whether or not the plan has a unit for it

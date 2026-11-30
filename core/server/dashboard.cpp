@@ -541,6 +541,19 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             l["ssd_deposits"]      = s.link.ssd_deposits;
             l["ssd_deposit_bytes"] = s.link.ssd_deposit_bytes;
             l["pool_evictions"]     = s.link.pool_evictions;
+            if (s.link.pf.on) {
+                json f;
+                f["predicted"]      = s.link.pf.predicted;
+                f["prefetched"]     = s.link.pf.prefetched;
+                f["prefetch_bytes"] = s.link.pf.prefetch_bytes;
+                f["hits"]           = s.link.pf.hits;
+                f["hit_bytes"]      = s.link.pf.hit_bytes;
+                f["wasted"]         = s.link.pf.wasted;
+                f["wasted_bytes"]   = s.link.pf.wasted_bytes;
+                f["sync_units"]     = s.link.pf.sync_units;
+                f["sync_bytes"]     = s.link.pf.sync_bytes;
+                l["file_prefetch"]  = f;
+            }
             l["prefetched"]     = s.link.prefetched;
             l["prefetch_bytes"] = s.link.prefetch_bytes;
             l["staged_bytes"]   = s.link.staged_bytes;

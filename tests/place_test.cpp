@@ -48,6 +48,19 @@ const RadKernelInfo g_host_info = { "fake_host", "gemm", "gemm", "", "", "",
 KernelRow g_dev_row;
 KernelRow g_host_row;
 
+
+/* An environment variable set for a scope (the file stager reads RADIANCE_FILE_WHOLE_LATE at init). */
+struct ScopedEnv {
+    std::string k;
+    bool had = false;
+    std::string old;
+    ScopedEnv(const char* key, const char* v) : k(key) {
+        if (const char* o = std::getenv(key)) { had = true; old = o; }
+        ::setenv(key, v, 1);
+    }
+    ~ScopedEnv() { if (had) ::setenv(k.c_str(), old.c_str(), 1); else ::unsetenv(k.c_str()); }
+};
+
 struct Fixture {
     Program prog;
 
@@ -1337,6 +1350,9 @@ static std::string own_file(const char* leaf) {
 }
 
 TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
+    /* The read ahead at the current layer's trigger (RADIANCE_FILE_WHOLE_LATE=0); the held read
+     * is checked at the end of the_file_stager_reads_each_routed_layer_from_the_container. */
+    ScopedEnv at_trigger("RADIANCE_FILE_WHOLE_LATE", "0");
     /* Three routed layers of four 20 MiB experts; 0 and 2 are popular and stay resident, so 1
      * and 3 of each layer are read from the container. This places resident bytes between
      * file-tier ones (skipped, not read through), makes a layer's file-tier part (40 MiB) wider
@@ -1459,6 +1475,35 @@ TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
     CHECK_EQ(m.stats().ssd_layers, (uint64_t)(2 * L));
     CHECK_EQ(m.stats().ssd_units, (uint64_t)(2 * L * 2));
     CHECK_EQ(m.stats().ssd_preads, (uint64_t)(2 * L * 3));
+    /* The default policy holds the read of the next layer until the current layer's expert ops
+     * are issued (the first op past its last). Here layer l + 1's first op follows layer l's last
+     * directly, so no op comes between and each layer is read at its own trigger instead; the
+     * bytes and the releases are the same. */
+    {
+        ScopedEnv late("RADIANCE_FILE_WHOLE_LATE", "1");
+        FileStager fl;
+        CHECK_OK(fl.init(f.prog, p, &m));
+        for (int pass = 0; pass < 2; ++pass) {
+            RadBatch b{};
+            CHECK(fl.begin_pass(&b));
+            bool resync = false;
+            CHECK_OK(fl.before_op(0, s, &resync));
+            CHECK(all(0, true) && all(1, false) && all(2, false));
+            CHECK_OK(fl.before_op(1, s, &resync));      /* layer 0 starts; layer 1 held */
+            CHECK(all(0, true) && all(1, false) && all(2, false));
+            CHECK_OK(fl.after_op(1, s));
+            CHECK_OK(fl.before_op(2, s, &resync));
+            CHECK(all(1, false));
+            CHECK_OK(fl.before_op(3, s, &resync));      /* layer 1 starts: 0 released, 1 read here */
+            CHECK(all(0, false) && all(1, true) && all(2, false));
+            CHECK_OK(fl.before_op(4, s, &resync));
+            CHECK_OK(fl.before_op(5, s, &resync));      /* layer 2 starts: 1 released, 2 read */
+            CHECK(all(0, false) && all(1, false) && all(2, true));
+            CHECK_OK(fl.before_op(6, s, &resync));
+            CHECK_OK(fl.end_pass(s));
+            for (int l = 0; l < L; ++l) CHECK(all(l, false));
+        }
+    }
     rad_stream_sync(m.transfer_stream());
     rad_stream_destroy(s);
     std::remove(path.c_str());
@@ -1556,6 +1601,9 @@ int32_t unit_at(const Plan& p, int32_t layer, int32_t expert) {
  * to be computed from the zero region. A second slice of a layer's rows routes again, and what it
  * routes that the first did not is read then. */
 TEST(the_file_stager_reads_a_layer_with_the_counts_its_own_router_wrote) {
+    /* The read ahead at the current layer's trigger (RADIANCE_FILE_WHOLE_LATE=0); the held read
+     * is checked at the end of the_file_stager_reads_each_routed_layer_from_the_container. */
+    ScopedEnv at_trigger("RADIANCE_FILE_WHOLE_LATE", "0");
     Fixture f;
     const int L = 3;
     build_moe_layers(f, L, 4, 2 * MiB + 1000, MiB + 24);
@@ -1876,6 +1924,9 @@ TEST(a_full_pool_gives_back_its_coldest_unit_and_the_stager_reads_it_again) {
  * units back (the weights would point at the zero region for an op still to come), while the same
  * pass's read-ahead from the next layer on is free to take it. */
 TEST(a_read_ahead_never_takes_a_pooled_unit_of_the_layer_about_to_run) {
+    /* The read ahead at the current layer's trigger (RADIANCE_FILE_WHOLE_LATE=0); the held read
+     * is checked at the end of the_file_stager_reads_each_routed_layer_from_the_container. */
+    ScopedEnv at_trigger("RADIANCE_FILE_WHOLE_LATE", "0");
     Fixture f;
     const int L = 3;
     build_moe_layers(f, L, 4, MiB + 1000, MiB / 2 + 24);
