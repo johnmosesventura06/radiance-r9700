@@ -365,3 +365,13 @@ Parts of the DeepSeek-V4.1-Flash support are ported from mikoskinen/r9700-exact-
 (core/engine_bringup.cpp, tools/rad_sidecar.cpp), and the scheduler's depth-0 and lookup / head
 hybrid drafting (core/sched/draft.cpp, core/sched/scheduler.cpp). The commits each came from are
 named in this repository's history.
+
+----------------------------------------------------------------------------------------------------
+radiance-r9700
+Copyright 2026 John Ventura
+
+This repository is a fork of radiance (https://codeberg.org/StillDeadcode/radiance) by Deadcode and
+the radiance contributors, licensed under the Apache License, Version 2.0. The fork adds the KV
+journal, the DeepSeek-V4.1 serving work for two R9700 cards (expert file tier, prefill staging, DSpark
+drafting with a confidence window), the CPU tails, the lane configs and scripts; the files it changed
+carry those changes under the same license. The upstream README is kept as README.upstream.md.
