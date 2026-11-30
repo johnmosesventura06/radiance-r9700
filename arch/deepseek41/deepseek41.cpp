@@ -353,7 +353,9 @@ struct Layer {
  *                 arch/common/rad_block_dspark.h) into the proposal buffer. Every row predicts the token
  *                 after it (forward_head: logits[i] + bias(output_ids[i]) -> output_ids[i + 1]), so the
  *                 block is the depth.
- *   not applied   the confidence head (adaptive block length; it changes no proposal), and, by default,
+ *   host side     the confidence head (it changes no proposal): the head's pre-norm rows stay in dspark_head_x
+ *                 and the engine computes each draft's logit from them (--draft-confidence, sched/draft_conf.h).
+ *   not applied   by default,
  *                 the bias from outside the head's top `cand` (the walk's only approximation, acceptance
  *                 only); dspark-walk walks the whole vocabulary instead (below). */
 struct Dsp {
@@ -370,6 +372,9 @@ struct Dsp {
     rad_buf x = 0, xn = 0, h0 = 0, h1 = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
     rad_buf qr = 0, qrn = 0, q = 0, kv_ = 0, kvn = 0, o = 0, oa = 0, attn_out = 0, poff = 0, apos = 0;
     rad_buf fin = 0, rows = 0, logits = 0, cand_ = 0, unary = 0, pairs = 0, gath = 0, tokens = 0;
+    /* The head's hc collapse before its norm, kept past the pass: the engine reads it back for the
+     * confidence head (--draft-confidence; model.py DSparkConfidenceHead reads this x). */
+    rad_buf hx = 0;
     ActQ act{};
     MoeQ::Wire mw{};
     rad_weight fc = 0, main_norm = 0, norm = 0, mk1 = 0, mk2 = 0;
@@ -402,6 +407,14 @@ struct Model {
     Geom g{};
     Cfg c{};
     std::vector<Layer> layers;
+    /* Router-ahead's kept top-k (top_k + 4), or 0: RADIANCE_ROUTE_AHEAD=1 (buffers()). */
+    int64_t ahead_k = 0;
+    /* RADIANCE_DS41_SH_EARLY=1: MoeQ::Config::early_shared on every routed layer. */
+    int sh_early = 0;
+    /* RADIANCE_DS41_COMP_ROWS: 1 issues a kv source's compressor tail (pool, norm, angles, rope
+     * round trips, stores) at the work list's real bound instead of `work` rows; 2 the index key
+     * GEMM too. 0 (default): the whole height, as before. */
+    int comp_rows = 0;
     int64_t work = 0, cmax = 0;
     /* --calib-layers, hi exclusive. Both 0: the tap is off. */
     int calib_lo = 0, calib_hi = 0;
@@ -469,6 +482,11 @@ struct Model {
     int n_stage = 0;
 };
 static std::unique_ptr<Model> models[MAX_RANKS];
+/* A sizing declare's model (RadBuildCtx::shape_probe): the core declares again at smaller step sizes
+ * to lend the activation arena above them to the expert slab, and the step function must keep
+ * reading the real declare's model, so a sizing declare writes here (one per thread: the core runs
+ * the levels and ranks in parallel). */
+static thread_local std::unique_ptr<Model> probe_model;
 /* The model whose name map is being declared (declare() on this thread). */
 static thread_local Model* naming = nullptr;
 
@@ -956,6 +974,14 @@ static void index_runs(Model& m) {
 }
 
 static int buffers(RadBuilder* b, Model& m) {
+    {
+        const char* ra = std::getenv("RADIANCE_ROUTE_AHEAD");
+        m.ahead_k = ra && std::atoi(ra) != 0 ? m.c.top_k + 4 : 0;
+        const char* se = std::getenv("RADIANCE_DS41_SH_EARLY");
+        m.sh_early = se && std::atoi(se) != 0 ? 1 : 0;
+        const char* cr = std::getenv("RADIANCE_DS41_COMP_ROWS");
+        m.comp_rows = cr ? std::max(0, std::min(2, std::atoi(cr))) : 0;
+    }
     auto& g = m.g;
     auto& nm = m.nm;
     const auto& c = m.c;
@@ -1032,7 +1058,28 @@ static int buffers(RadBuilder* b, Model& m) {
     mw.ids = decl_b(b, nm.f("expert_ids"), RAD_I32, { T, c.top_k });
     mw.ew = decl_b(b, nm.f("expert_weights"), RAD_F32, { T, c.top_k });
     mw.eoff = decl_b(b, nm.f("expert_offsets"), RAD_I32, { c.n_expert + 1 });
-    mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { c.n_expert });
+    /* Persistent, not transient: the routing counts are what the file stager reads at each routed
+     * layer's first expert op (Ctx::route_counts_device), and a transient buffer moves with the
+     * arena level and shares its bytes by liveness (no declared op reads it after the experts), so
+     * the core refuses it and the stager reads every routed layer's file-tier experts whole on
+     * every step -- on DeepSeek-V4.1 IQ3_XXS at tp 2 the whole 48.7 GiB a rank on disk per decode
+     * step instead of the experts the step routes. One buffer every layer's router rewrites, read
+     * at each layer's trigger in stream order, as glm5next shares its own. */
+    mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { c.n_expert }, RAD_BUF_PERSIST);
+    /* Router-ahead (RADIANCE_ROUTE_AHEAD=1): every routed layer after the first also ranks its
+     * experts on the previous layer's router input, top_k + 4 kept, for the file stager's
+     * prediction and its hit-rate report (MoeQ::Config::ahead_k). Off by default. */
+    /* All three persistent and MoeQ::kAheadRows tall: the ops are declared with the layer they
+     * predict and issued in the layer before, so a transient buffer would share bytes by a
+     * liveness that is not when they run. */
+    if (m.ahead_k > 0) {
+        const int64_t ar = std::min<int64_t>(T, MoeQ::kAheadRows);
+        mw.ahead_logits = decl_b(b, nm.f("router_ahead_logits"), RAD_F32, { ar, c.n_expert },
+                                 RAD_BUF_PERSIST);
+        mw.ahead_ids = decl_b(b, nm.f("router_ahead_ids"), RAD_I32, { ar, m.ahead_k }, RAD_BUF_PERSIST);
+        mw.ahead_ew = decl_b(b, nm.f("router_ahead_weights"), RAD_F32, { ar, m.ahead_k },
+                             RAD_BUF_PERSIST);
+    }
     mw.sorted = decl_b(b, nm.f("expert_sorted"), RAD_I32, { T * c.top_k });
     mw.egu = bf("expert_gate_up", { T * c.top_k, 2 * c.n_ff });
     mw.eff.x = bf("expert_ff", { T * c.top_k, c.n_ff });
@@ -1530,6 +1577,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.norm_topk = c.norm_topk;
     s.cfg.sigmoid_router = 1;
     s.cfg.router_score = "sqrtsoftplus";
+    s.cfg.ahead_k = l > 0 ? m.ahead_k : 0;
+    s.cfg.early_shared = m.sh_early;
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
@@ -1569,6 +1618,19 @@ static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const R
     }
     d.n_expert = gi(meta, "dspark.expert_count", c.n_expert);
     d.top_k = gi(meta, "dspark.expert_used_count", c.top_k);
+    /* RADIANCE_DSPARK_TOPK=N: the drafter's stages route each row to N experts instead of
+     * the checkpoint's (3), the mixture weights renormalised over those N. A drafter whose experts are
+     * read from the host pool pays its pass by the experts its rows reach (about 26 ms of a 34 ms trunk
+     * step at 3 on two R9700s), so fewer is a cheaper pass for somewhat worse proposals; the trunk
+     * verifies, so the output does not change. */
+    if (const char* e = std::getenv("RADIANCE_DSPARK_TOPK"); e && *e) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v >= 1 && v < d.top_k) {
+            rad_note(b, "DSpark drafter: %ld of its %lld experts a row (RADIANCE_DSPARK_TOPK)", v,
+                     (long long)d.top_k);
+            d.top_k = v;
+        }
+    }
     d.rank = gi(meta, "dspark.markov_rank", 0);
     d.noise = gi(meta, "dspark.noise_token_id", -1);
     d.cand = gi(meta, "dspark.markov_top_k", 16);
@@ -1801,7 +1863,8 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     mw.ids = decl_b(b, nm.f("dspark_expert_ids"), RAD_I32, { Q, d.top_k });
     mw.ew = decl_b(b, nm.f("dspark_expert_weights"), RAD_F32, { Q, d.top_k });
     mw.eoff = decl_b(b, nm.f("dspark_expert_offsets"), RAD_I32, { d.n_expert + 1 });
-    mw.ecnt = decl_b(b, nm.f("dspark_expert_counts"), RAD_I32, { d.n_expert });
+    /* Persistent for the same reason as the trunk's (expert_counts above). */
+    mw.ecnt = decl_b(b, nm.f("dspark_expert_counts"), RAD_I32, { d.n_expert }, RAD_BUF_PERSIST);
     mw.sorted = decl_b(b, nm.f("dspark_expert_sorted"), RAD_I32, { Q * d.top_k });
     mw.egu = bf("dspark_expert_gate_up", { Q * d.top_k, 2 * c.n_ff });
     mw.eff.x = bf("dspark_expert_ff", { Q * d.top_k, c.n_ff });
@@ -1813,6 +1876,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     mw.sout = bf("dspark_shared_out", { Q, D });
     mw.sgate = bf("dspark_shared_one", { Q, 1 });
     d.fin = bf("dspark_final", { Q, D });
+    d.hx = decl_b(b, nm.f("dspark_head_x"), RAD_BF16, { Q, D }, RAD_BUF_PERSIST);
     d.rows = bf("dspark_head_in", { Q, D });
     d.logits = decl_b(b, nm.f("dspark_logits"), RAD_F32, { Q, g.n_vocab });
     d.cand_ = decl_b(b, nm.f("dspark_cand"), RAD_I32, { Q, R });
@@ -1916,8 +1980,8 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
 
     /* ---- the head: the last stage's ffn gates collapse the streams, its norm, the trunk's lm_head */
     d.contract = op(b, "mhc_collapse", { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("hc", c.hc), RAD_STR("dtype", "bf16") },
-                    {}, { d.h0, d.pre_f }, { d.x });
-    d.fnorm = rmsnorm(b, m, Q, d.norm, D, d.x, d.fin);
+                    {}, { d.h0, d.pre_f }, { d.hx });
+    d.fnorm = rmsnorm(b, m, Q, d.norm, D, d.hx, d.fin);
     d.gather = op(b, "gather_rows", { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_STR("dtype", "bf16") }, {},
                   { d.fin }, { d.rows });
     const auto ht = m.wty.find(m.head);
@@ -2060,7 +2124,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 rad_dtype_name(ctx->kv_dtype));
         return RAD_E_UNSUPPORTED;
     }
-    auto& slot = models[ctx->rank];
+    /* A sizing declare (shape_probe) runs after the real one and leaves it untouched; see
+     * probe_model. */
+    const Model* real = ctx->shape_probe ? models[ctx->rank].get() : nullptr;
+    if (ctx->shape_probe && !real) return RAD_E_STATE;
+    auto& slot = ctx->shape_probe ? probe_model : models[ctx->rank];
     slot = std::make_unique<Model>();
     auto& m = *slot;
     if (ctx->kv_dtype == RAD_F8E4M3) {
@@ -2081,8 +2149,34 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int l = 0; l < c.n_layer; ++l)
         if (c.ratio[(size_t)l] > 0 && (rmin == 0 || c.ratio[(size_t)l] < rmin)) rmin = c.ratio[(size_t)l];
     m.work = g.max_tok + g.max_seqs;
+    /* The compressor's work rows (comp_stage, comp_page, comp_bpos and the compressed rows after
+     * them: comp_pooled, comp_latent, index_k ...) are issued at the real declare's m.work on every
+     * step, whatever its height (step(): `rows = m.work` at a tailed source), so those buffers keep
+     * the real height at every level of a sizing declare; every other activation is addressed by
+     * the step's own rows (T). */
+    if (real) m.work = real->work;
+    /* The DSpark drafter's buffers are sized by max_tok and the block queries; not audited for a
+     * smaller step, so a sizing declare with the drafter on is refused and the arena is not lent.
+     * RADIANCE_DS41_DRAFT_LEVELS=1 takes the level: audited -- the context pass's
+     * rows (dspark_src, _main, _ctx_kv) follow the step's rows like the trunk's, and every query-pass
+     * plane is [Q = min(max_seqs * block, max_tok)] rows, the same at any level above 256 tokens.
+     * Without the level the arena's spare 3+ GiB a card is not lent to the expert slab at decode,
+     * which on the IQ2 lane costs drafting ~3.5 ms a step against spec off. A wrong level would
+     * show as collapsed acceptance (stale source rows), never as different text. */
+    static const bool draft_levels = [] {
+        const char* e = std::getenv("RADIANCE_DS41_DRAFT_LEVELS");
+        return e && *e && *e != '0';
+    }();
+    if (ctx->shape_probe && m.dsp.on && !(draft_levels && ctx->max_tok >= m.dsp.Q)) return RAD_E_UNSUPPORTED;
     m.cmax = g.max_ctx / std::max<int64_t>(rmin, 1) + 1;
     index_runs(m);
+    /* The indexer's runs too: the real declare names one index_score op a run (iparts of them, at
+     * irows rows), and a sizing declare must name the same graph (the core compares the ops). The
+     * step splits a step of T rows by the real irows, so a level's plane keeps that height. */
+    if (real) {
+        m.irows = real->irows;
+        m.iparts = real->iparts;
+    }
     DS_TRY(buffers(b, m));
     /* The drafter's source rows, one hc-mean row a target layer, written by the trunk step. */
     if (m.dsp.on && !m.zero &&
@@ -2204,6 +2298,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.calib_hi = ctx->calib_layer_hi > ctx->calib_layer_lo ? ctx->calib_layer_hi : (int)c.n_layer;
     }
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
+    /* Router-ahead: each layer issues the next one's ahead ops behind its own router. */
+    for (size_t i = 0; m.ahead_k > 0 && i + 1 < m.layers.size(); ++i)
+        if (m.layers[i + 1].moe.op_ahead_select) m.layers[i].moe.ahead_next = &m.layers[i + 1].moe;
     /* A layer whose next consumer declared the fused form can hand it the sum. The MoE block
      * skips its own all-reduce only while the step is inside that form's row cap, so a wide
      * prefill still reduces on its own and the plain post_collapse_norm runs. */
@@ -2354,8 +2451,8 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                     brows(d.h0, T));
     }
 
-    RAD_ISSUE_N(x, d.contract, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T));
-    RAD_ISSUE_N(x, d.fnorm, T, brows(d.x, T), RAD_W(d.norm), brows(d.fin, T));
+    RAD_ISSUE_N(x, d.contract, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.hx, T));
+    RAD_ISSUE_N(x, d.fnorm, T, brows(d.hx, T), RAD_W(d.norm), brows(d.fin, T));
     const int64_t N = batch->n_out;
     if (N <= 0) return;
     RAD_ISSUE_N(x, d.gather, N, brows(d.fin, T), praw(batch->out_ids, RAD_I32, N), brows(d.rows, N));
@@ -2574,6 +2671,17 @@ static void step(RadCtx* x, const RadBatch* batch) {
                     }
                     tpitch = tb->state_index_pitch > 0 ? tb->state_index_pitch : 1;
                     rows = m.work;
+                    /* RADIANCE_DS41_COMP_ROWS (Model::comp_rows): the work list's real bound,
+                     * ceil(T / ratio) + n_seq (qsa_work's own: one block per `ratio` tokens plus
+                     * one straddling block a sequence), instead of the whole `work` height. Past
+                     * the real count qsa_work writes page -1 and bpos 0, so the rows cut are ones
+                     * entry_store skips and whose angles (position 0) every launch writes alike;
+                     * each kept row is computed by the same per-row kernels (the norms fold a row
+                     * in a partition independent of the launch's rows, r4d_lanes_sumsq). At decode
+                     * that is 2-3 rows instead of max_tok + max_seqs (16386): the compressor's
+                     * norm, rope round trips, pool, angle table and stores no longer launch a
+                     * grid of mostly idle workgroups at every kv-source layer. */
+                    if (m.comp_rows) rows = std::min<int64_t>(m.work, (T + r - 1) / r + S);
                     page = brows(m.page, rows);
                     bpos = brows(m.bpos, rows);
                 }
@@ -2632,8 +2740,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
             const auto c_tab = [&] {
                 if (L.src) RAD_ISSUE_N(x, L.c_tab, rows, bpos, brows(m.cs_b, g.max_ctx));
             };
+            /* The index key GEMM keeps the whole work height unless comp_rows is 2: a linear may
+             * take another kernel (another sum order) at another M. */
+            const int64_t k_rows = ctail && m.comp_rows == 1 ? m.work : rows;
             const auto k_gemm = [&] {
-                if (L.src) lin_issue(x, m, L.k_gemm, rows, brows(m.lat, rows), L.ik_w, brows(m.ik, rows));
+                if (L.src) lin_issue(x, m, L.k_gemm, k_rows, brows(m.lat, k_rows), L.ik_w, brows(m.ik, k_rows));
             };
             /* The index key's norm, rope and round trip (k_f where declared); the latent's rope and
              * round trip (l_f where declared); the index query's (i_f where declared). Each part
@@ -2838,6 +2949,22 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * engine and rad-convert trim --mm-max-patches to a multiple of merge*merge (9). */
     const int64_t vd = rad_meta_geti(meta, "vision_config.downsample_ratio", 0);
     if (vd > 1 && vd <= 8) out->enc_merge = (int)(vd * vd);
+    /* declare() honours shape_probe (probe_model): the core sizes the activation arena at smaller
+     * steps and lends the rest to the expert slab while steps are that small -- on the TP2 IQ2_XXS
+     * lane an 8 GiB arena planned for 16K-token prefill steps, idle at decode. RADIANCE_DS41_LEND=0
+     * keeps it unlent (A/B). */
+    {
+        const char* e = std::getenv("RADIANCE_DS41_LEND");
+        out->shape_probe_ok = (e && e[0] == '0') ? 0 : 1;
+    }
+    /* A decode pass is ~1470 dispatches, ~37 a layer, most of them small and each depending on the
+     * one before; the trunk's kernels (libr4d's r4d_ds41_*) have chained forms, so the barrier bit's
+     * launch gap between them becomes a wait in the next kernel's prologue. The same kernels on
+     * the same operands, so the same tokens out. RADIANCE_DS41_CHAIN=0 keeps them off (A/B). */
+    {
+        const char* e = std::getenv("RADIANCE_DS41_CHAIN");
+        out->chain_pays = (e && e[0] == '0') ? RAD_CHAIN_NONE : RAD_CHAIN_ALWAYS;
+    }
     return RAD_OK;
 }
 

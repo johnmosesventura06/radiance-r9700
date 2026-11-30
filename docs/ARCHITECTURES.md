@@ -1130,6 +1130,25 @@ the drafter's bf16 linears from a small `rad-sidecar` container (q8_0, about hal
 drafter only proposes, so the answers stay the trunk's. Prompt lookup (`spec-ngram`) turns the
 drafter off and also serves.
 
+**The confidence head and the adaptive window.** `draft-confidence: FILE` serves the release's DSpark
+confidence head (`mtp.2.confidence_head.proj`, which no container weight holds) from a small host
+file: its hidden half as a vector and its Markov half folded per predecessor token
+(`cm[t] = proj[dim:] . markov_head.embed[t]`). The plugin keeps the head's hc collapse before its
+norm (`dspark_head_x`, model.py's `x`) past the query pass; the engine reads those rows back and
+computes each draft's logit, `w_h . x[j] + cm[draft j's predecessor]`. Each step then verifies `K`
+of the block's drafts, 0 to 5: the `K` with the most expected tokens a millisecond, from the logits
+calibrated per draft position against observed outcomes and the measured wall time of a step by
+query rows (`core/sched/draft_conf.h`). Every draft is scored against the tokens the sequence emits
+next, verified or not, so the calibration does not depend on the windows chosen. A measured gate
+also turns the query pass off where plain steps emit more tokens a millisecond, probing it again on
+a backed-off interval. Steps are planned after the commit in this mode (none is issued ahead), and
+a sequence the head did not draft for takes a plain row (no prompt-lookup fallback).
+`RADIANCE_DSPARK_TOPK=N` routes each drafter row to N of its experts instead of 3: a drafter whose
+experts sit in the host pool pays its pass by the experts it reaches. Measured on 2x R9700 at
+IQ2_XXS (spec5, experts in the host pool, q8_0): the drafter pass takes about 26 ms beside a 34 ms
+trunk step; the per-position conditional acceptance is 0.69 / 0.61 / 0.59 / 0.71 / 0.68 with the
+top-candidate walk and 0.74 / 0.76 / 0.69 / 0.75 / 0.72 with `dspark-walk: on`.
+
 **Pictures.** The release's vision tower, its 3x3 aligner and the typed image span are declared when
 the container carries the tower and the deployment asks for an encoder (`arch/deepseek41/ds41_vision.h`);
 the Engram gate is shut over the image span.

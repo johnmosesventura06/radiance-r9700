@@ -455,6 +455,37 @@ const func_builtins & global_builtins() {
             }
             return out;
         }},
+        // RADIANCE (this fork): Python's dict(mapping, **kwargs) -- a copy of an object with keys added or
+        // replaced. DeepSeek-V4.1's chat template (Unsloth's port) builds every message with it; without it the
+        // template compiles but cannot render, and /v1/chat/completions answers 501.
+        {"dict", [](const func_args & args) -> value {
+            decltype(mk_val<value_object>()) out;
+            bool have_base = false;
+            for (const auto & arg : args.get_args()) {
+                if (is_val<value_kwarg>(arg)) {
+                    continue;
+                }
+                if (have_base) {
+                    throw raised_exception("dict() takes at most one positional argument");
+                }
+                if (!is_val<value_object>(arg)) {
+                    throw raised_exception("dict() positional argument must be a mapping");
+                }
+                value base = arg;
+                out = mk_val<value_object>(base);
+                have_base = true;
+            }
+            if (!have_base) {
+                out = mk_val<value_object>();
+            }
+            for (const auto & arg : args.get_args()) {
+                if (is_val<value_kwarg>(arg)) {
+                    auto kwarg = cast_val<value_kwarg>(arg);
+                    out->insert(kwarg->key, kwarg->val);
+                }
+            }
+            return out;
+        }},
         {"strftime_now", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             std::string format = args.get_pos(0)->as_string().str();

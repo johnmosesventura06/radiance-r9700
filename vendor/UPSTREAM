@@ -107,6 +107,10 @@ vendor/llama/common/jinja/                   <- llama.cpp common/jinja/
                    appended one step at a time, uncapped, and chained repetitions multiply past
                    any bound -- so a repetition whose result passes 64 MiB throws the same
                    exception, at any step of the chain.
+                   Added in this fork: a `dict(mapping, **kwargs)` global with
+                   Python's semantics (a copy of the mapping, keys added or replaced). DeepSeek-V4.1's
+                   chat template (Unsloth's port) builds every message with it; without it the template
+                   compiles but cannot render and /v1/chat/completions answers 501.
 
 vendor/llama/common/chat.{h,cpp}
 vendor/llama/common/chat-auto-parser.h

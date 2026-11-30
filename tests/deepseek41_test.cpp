@@ -4,6 +4,7 @@
 
 #include "arch_fakes.h"
 
+#include <cstring>
 #include <map>
 #include <string>
 
@@ -273,6 +274,207 @@ TEST(ds41_exl3_experts_are_served_by_the_exl3_ops) {
         }
         CHECK_EQ(n_gu, 3);
         CHECK_EQ(n_dn, 3);
+    }
+}
+
+/* The file stager reads a routed layer's file-tier experts by the layer's routing counts, copied
+ * back at its first expert op from the buffer the last route report named; it takes them only from
+ * a RAD_BUF_PERSIST buffer, whose address is the same in every pass (Ctx::route_counts_device), and
+ * reads every layer whole otherwise -- all of a rank's on-disk experts every decode step. Every
+ * report names a persistent buffer, at one rank and at three. */
+TEST(ds41_routing_counts_are_persistent_so_the_file_stager_reads_only_what_routes) {
+    for (int world : { 1, 3 }) {
+        Ds41Meta dm(2);
+        const int rank = world - 1;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, rank, world);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        auto k = kit(b, { 1, 1 }, { 30 });
+        auto passes = run_passes(b, deepseek41::step, { k.get() }, rank, world);
+        CHECK(steps_ok(passes));
+        size_t n = 0;
+        for (const auto& p : passes)
+            for (const void* q : p->routed_counts) {
+                const rad_buf h = fake_buf_of(q, b.bufs.size());
+                CHECK(h != 0);
+                if (!h) continue;
+                CHECK_EQ(b.bufs[(size_t)h - 1].d.kind, (int)RAD_BUF_PERSIST);
+                ++n;
+            }
+        CHECK(n >= 3);
+    }
+}
+
+/* The engine's arena levels declare again at a smaller max_tok (RadBuildCtx::shape_probe): the
+ * plugin offers it (probe), a sizing declare leaves the real declare's model in place (the step
+ * reads it), names the same buffers with the same widths and no more rows, and keeps the
+ * compressor's work rows (comp_stage, comp_page, comp_bpos and the compressed rows the step issues
+ * at the real m.work) at their full height. With the drafter on it is refused. */
+TEST(ds41_sizing_declares_keep_the_real_model_and_the_work_rows) {
+    {
+        Ds41Meta dm(2);
+        RadArchProbe pb{};
+        REQUIRE_EQ(deepseek41::probe(&dm.meta, &pb), RAD_OK);
+        CHECK_EQ(pb.shape_probe_ok, 1);
+    }
+    for (int world : { 1, 3 }) {
+        Ds41Meta dm(2);
+        const int rank = world - 1;
+        RadBuildCtx c = ds41_ctx(RAD_BF16, rank, world);
+        c.max_tok = 512;
+        RadBuilder full;
+        full.kv_block = 2;
+        ds41_encs(full);
+        REQUIRE_EQ(deepseek41::declare(&full, &dm.meta, &c), RAD_OK);
+        const deepseek41::Model* real = deepseek41::models[rank].get();
+        REQUIRE(real != nullptr);
+        const int64_t work = real->work;
+        CHECK_EQ(work, (int64_t)(512 + 2));
+        for (int64_t R : { 64, 256 }) {
+            RadBuildCtx q = c;
+            q.max_tok = R;
+            q.shape_probe = 1;
+            RadBuilder small;
+            small.kv_block = 2;
+            ds41_encs(small);
+            REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &q), RAD_OK);
+            CHECK(deepseek41::models[rank].get() == real);
+            CHECK_EQ(real->work, work);
+            CHECK_EQ(real->g.max_tok, (int64_t)512);
+            REQUIRE_EQ(small.bufs.size(), full.bufs.size());
+            int smaller = 0;
+            for (size_t i = 0; i < full.bufs.size(); ++i) {
+                const RecBuf& a = full.bufs[i];
+                const RecBuf& b = small.bufs[i];
+                CHECK_EQ(a.name, b.name);
+                CHECK_EQ(a.d.rank, b.d.rank);
+                CHECK_EQ(a.d.kind, b.d.kind);
+                for (uint32_t d = 1; d < a.d.rank; ++d) CHECK_EQ(b.d.shape[d], a.d.shape[d]);
+                if (a.d.rank > 0) {
+                    CHECK(b.d.shape[0] <= a.d.shape[0]);
+                    smaller += b.d.shape[0] < a.d.shape[0];
+                }
+                for (const char* w : { "comp_stage", "comp_page", "comp_bpos", "comp_pooled", "comp_latent",
+                                       "comp_latent_normed", "index_k", "index_k_normed" })
+                    if (a.name.find(w) != std::string::npos && a.name.size() - a.name.find(w) == std::strlen(w))
+                        CHECK_EQ(b.d.shape[0], a.d.shape[0]);
+            }
+            CHECK(smaller > 0);
+        }
+        /* the step still runs on the real model after the sizing declares */
+        auto k = kit(full, { 1, 1 }, { 30 });
+        auto passes = run_passes(full, deepseek41::step, { k.get() }, rank, world);
+        CHECK(steps_ok(passes));
+    }
+}
+
+/* The core compares a sizing declare's ops with the real declare's: the same op at every index, and
+ * the same fixed parameters (a capacity -- qsa_work's work -- may only be no larger). At a deep
+ * context the indexer scores a step in several runs, one index_score op each; a smaller max_tok must
+ * name the same runs. */
+TEST(ds41_sizing_declares_name_the_real_graph_at_a_deep_context) {
+    Ds41Meta dm(2);
+    const int world = 1, rank = 0;
+    RadBuildCtx c = ds41_ctx(RAD_BF16, rank, world);
+    c.max_tok = 1024;
+    c.max_ctx = 524288;   /* 262145 compressed rows: 256-row index runs, four a 1024-token step */
+    RadBuilder full;
+    full.kv_block = 2;
+    ds41_encs(full);
+    REQUIRE_EQ(deepseek41::declare(&full, &dm.meta, &c), RAD_OK);
+    CHECK(deepseek41::models[rank]->iparts > 1);
+    for (int64_t R : { 256, 512 }) {
+        RadBuildCtx q = c;
+        q.max_tok = R;
+        q.shape_probe = 1;
+        RadBuilder small;
+        small.kv_block = 2;
+        ds41_encs(small);
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &q), RAD_OK);
+        REQUIRE_EQ(small.ops.size(), full.ops.size());
+        int differ = 0;
+        for (size_t i = 0; i < full.ops.size(); ++i) {
+            if (small.ops[i].op != full.ops[i].op) {
+                fprintf(stderr, "    R %lld: op %zu is '%s', real '%s'\n", (long long)R, i,
+                        small.ops[i].op.c_str(), full.ops[i].op.c_str());
+                ++differ;
+                continue;
+            }
+            REQUIRE_EQ(small.ops[i].p.size(), full.ops[i].p.size());
+            for (size_t k = 0; k < full.ops[i].p.size(); ++k) {
+                const RecParam& a = full.ops[i].p[k];
+                const RecParam& b = small.ops[i].p[k];
+                if (a.kind == RAD_P_RANGE) continue;
+                if (full.ops[i].op == "qsa_work" && a.key == "work" && b.ival <= a.ival) continue;
+                if (a.ival != b.ival || a.sval != b.sval || a.dval != b.dval) {
+                    fprintf(stderr, "    R %lld: op %zu '%s' param '%s': %lld real, %lld small\n",
+                            (long long)R, i, full.ops[i].op.c_str(), a.key.c_str(), a.ival, b.ival);
+                    ++differ;
+                }
+            }
+        }
+        CHECK_EQ(differ, 0);
+        REQUIRE_EQ(small.bufs.size(), full.bufs.size());
+        for (size_t i = 0; i < full.bufs.size(); ++i) {
+            for (uint32_t d = 1; d < full.bufs[i].d.rank; ++d)
+                CHECK_EQ(small.bufs[i].d.shape[d], full.bufs[i].d.shape[d]);
+            if (full.bufs[i].d.rank > 0) CHECK(small.bufs[i].d.shape[0] <= full.bufs[i].d.shape[0]);
+        }
+    }
+}
+
+/* Router-ahead (RADIANCE_ROUTE_AHEAD=1): every routed layer after the first declares its own
+ * projection and correction over the shared router input at top_k + 4, into persistent buffers,
+ * and the layer before issues them behind its own routing -- before this layer's own router runs
+ * -- once a pass. Off, nothing of it is declared. */
+TEST(ds41_router_ahead_ranks_the_next_layer_on_this_layers_router_input) {
+    for (const bool on : { false, true }) {
+        if (on) setenv("RADIANCE_ROUTE_AHEAD", "1", 1);
+        else unsetenv("RADIANCE_ROUTE_AHEAD");
+        Ds41Meta dm(2);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        unsetenv("RADIANCE_ROUTE_AHEAD");
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        /* Per layer: its own select (top_k 2), then, from layer 1, its ahead pair (top_k 6). */
+        std::vector<rad_op> own, ahead;
+        for (size_t i = 0; i < b.ops.size(); ++i) {
+            const RecOp& o = b.ops[i];
+            if (o.op != "router_scored_topk") continue;
+            (pint(&o, "top_k") == 6 ? ahead : own).push_back((rad_op)(i + 1));
+            if (pint(&o, "top_k") == 6) {
+                CHECK_EQ(o.writes.size(), (size_t)2);
+                for (rad_buf w : o.writes)
+                    CHECK_EQ(b.bufs[(size_t)w - 1].d.kind, (int)RAD_BUF_PERSIST);
+            }
+        }
+        CHECK_EQ(own.size(), (size_t)3);
+        CHECK_EQ(ahead.size(), on ? (size_t)2 : (size_t)0);
+        auto k = kit(b, { 1, 1 }, { 30 });
+        auto passes = run_passes(b, deepseek41::step, { k.get() }, 0, 1);
+        CHECK(steps_ok(passes));
+        if (!on) continue;
+        /* Layer l's ahead select is issued once a pass, before layer l's own select. */
+        for (size_t l = 0; l < ahead.size(); ++l) {
+            int at = -1, own_at = -1, n = 0;
+            const auto& iss = passes[0]->issues;
+            for (size_t i = 0; i < iss.size(); ++i) {
+                if (iss[i].op == ahead[l]) { at = (int)i; ++n; }
+                if (iss[i].op == own[l + 1] && own_at < 0) own_at = (int)i;
+            }
+            CHECK_EQ(n, 1);
+            CHECK(at >= 0 && own_at >= 0 && at < own_at);
+        }
     }
 }
 
