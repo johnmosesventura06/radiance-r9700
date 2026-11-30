@@ -1,0 +1,27 @@
+# The checkpoint tensors Heretic-2 edited (rad-convert --changed): they are converted again, everything else is reused.
+model.language_model.layers.35.self_attn.o_proj.weight
+model.language_model.layers.39.self_attn.o_proj.weight
+model.language_model.layers.43.self_attn.o_proj.weight
+model.language_model.layers.47.self_attn.o_proj.weight
+model.language_model.layers.32.linear_attn.out_proj.weight
+model.language_model.layers.33.linear_attn.out_proj.weight
+model.language_model.layers.34.linear_attn.out_proj.weight
+model.language_model.layers.36.linear_attn.out_proj.weight
+model.language_model.layers.37.linear_attn.out_proj.weight
+model.language_model.layers.38.linear_attn.out_proj.weight
+model.language_model.layers.40.linear_attn.out_proj.weight
+model.language_model.layers.41.linear_attn.out_proj.weight
+model.language_model.layers.42.linear_attn.out_proj.weight
+model.language_model.layers.44.linear_attn.out_proj.weight
+model.language_model.layers.45.linear_attn.out_proj.weight
+model.language_model.layers.46.linear_attn.out_proj.weight
+model.language_model.layers.31.mlp.shared_expert.down_proj.weight
+model.language_model.layers.32.mlp.shared_expert.down_proj.weight
+model.language_model.layers.33.mlp.shared_expert.down_proj.weight
+model.language_model.layers.34.mlp.shared_expert.down_proj.weight
+model.language_model.layers.35.mlp.shared_expert.down_proj.weight
+model.language_model.layers.31.mlp.experts.down_proj
+model.language_model.layers.32.mlp.experts.down_proj
+model.language_model.layers.33.mlp.experts.down_proj
+model.language_model.layers.34.mlp.experts.down_proj
+model.language_model.layers.35.mlp.experts.down_proj

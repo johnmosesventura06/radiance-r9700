@@ -1,0 +1,31 @@
+# DeepSeek-V4.1-Flash, IQ2_XXS trunk experts + DSpark block drafter (IQ2_XXS), 2x R9700, TP 2, one session, 512K.
+# Placeholders (@MODELS_DIR@, @JOURNAL_DIR@, @TEMPLATE_DIR@) are filled by scripts/lane-up.sh from scripts/radiance.env.
+# Needs 128 GB RAM: the host pool below plus the KV host tier leave ~10 GB free; size host-pool-mib down on less RAM
+# (experts that fit neither VRAM nor the pool are then read from the container on NVMe, which is slower).
+server:
+  host: "0.0.0.0"
+  port: 8190
+memory:
+  gpu-headroom-mib: 768
+models:
+  ds41:
+    model: @MODELS_DIR@/ds41-iq2xxs-d2/ds41-iq2xxs-d2.rad
+    tp: 2
+    placement: expert_tiered
+    weights-disk-tier: true              # experts that fit neither VRAM nor the pool are read from the container (NVMe)
+    host-pool-mib: 106496                # large enough that no expert is read from the NVMe at decode
+    kv-cache-dtype: fp8
+    max-num-seqs: 1
+    max-model-len: 524288
+    num-speculative-tokens: 5            # DSpark block: up to 5 drafts a step
+    draft-confidence: @MODELS_DIR@/ds41-dspark-conf/dspark-conf.bin   # scripts/make-dspark-conf.py; the window 0..5 a step
+    dspark-walk: on                      # full-vocabulary Markov walk (+25% acceptance vs the top-16 walk)
+    draft-expert-placement: auto         # the drafter's experts are placed first, so they sit in VRAM
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 8192
+    ngram-placement: disk                # Engram tables stay on the NVMe
+    prefix-cache-mib: 1792               # host KV tier: one full 512K session, so a journal restore fits
+    prefix-cache-disk-dir: @JOURNAL_DIR@/ds41-iq2
+    prefix-cache-disk-gib: 200
+    override-chat-template: @TEMPLATE_DIR@/ds41-chat-template.jinja   # see README: the chat template
+    reasoning-effort: medium

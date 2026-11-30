@@ -1,0 +1,26 @@
+# Qwen3.8-Flash-Next, IQR-V4 container (4-bit IQR experts, int8 trunk), MTP + vision, 2x R9700, TP 2, 6 slots, 512K YaRN.
+# Placeholders are filled by scripts/lane-up.sh from scripts/radiance.env.
+server:
+  host: "0.0.0.0"
+  port: 8190
+memory:
+  gpu-headroom-mib: 96
+models:
+  flashnext:
+    model: @MODELS_DIR@/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 2
+    tp-wire: exact
+    max-num-seqs: 6
+    max-model-len: 524288
+    rope-scaling: yarn:2
+    placement: expert_tiered
+    host-pool-mib: 49152
+    kv-cache-dtype: i8
+    prefix-cache-mib: 8192
+    num-speculative-tokens: 3            # the model's MTP head
+    max-num-batched-tokens: 2048
+    ngram-placement: disk
+    prefix-cache-disk-dir: @JOURNAL_DIR@/flashnext
+    prefix-cache-disk-gib: 200
+    reasoning-effort: medium             # default for requests that set none (the template's default is xhigh)
+    reasoning-effort-map: {high: xhigh}
