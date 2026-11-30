@@ -1654,7 +1654,33 @@ uint64_t& seen_age(uint32_t ev) {
     return age[ev];
 }
 
+/* RADIANCE_HOST_SPIN_US=N: a host wait first polls the signal for up to N us before it sleeps in
+ * the driver. The driver wait's wake-up (interrupt, scheduler, a core leaving its idle state)
+ * costs tens of microseconds, and a decode pass waits ~40 times (the file stager's drain at every
+ * routed layer), each on the card's critical path: the card idles from the routing to the experts
+ * while the rank thread wakes. Polling burns the waiting core for at most N us a wait. 0 (the
+ * default) sleeps at once, as before. */
+static int64_t host_spin_ns() {
+    static const int64_t ns = [] {
+        const char* v = std::getenv("RADIANCE_HOST_SPIN_US");
+        const long us = v ? std::atol(v) : 0;
+        return (int64_t)(us > 0 ? std::min<long>(us, 1000000) : 0) * 1000;
+    }();
+    return ns;
+}
+
 int host_wait(hsa_signal_t sig) {
+    if (const int64_t spin = host_spin_ns(); spin > 0 && hsa_signal_load_scacquire(sig) != 0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        int n = 0;
+        while (hsa_signal_load_scacquire(sig) != 0) {
+            _mm_pause();
+            if ((++n & 63) == 0 &&
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0).count() >= spin)
+                break;
+        }
+    }
     if (hsa_signal_load_scacquire(sig) != 0) {
         if (!interrupts(sig)) {
             device_set_error("a host wait on a signal that raises no interrupt");

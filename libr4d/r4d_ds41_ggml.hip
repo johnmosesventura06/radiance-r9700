@@ -37,6 +37,7 @@
  */
 #include "r4d.h"
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
@@ -1140,7 +1141,10 @@ __device__ __forceinline__ void gg_row(const GgGemvArgs& A, const uint8_t* wb, c
     }
 }
 
-template <int T, int RPW, bool MOE, typename OT>
+/* CH r4dchain is the chained form (r4d_chain.h): it waits after staging the dequantisation table
+ * (constant data no launch writes) and before the first read of an operand, and every block adds
+ * once at the end (the loop below has no early return). The same arithmetic, so the same bits. */
+template <int T, int RPW, bool MOE, typename OT, class CH = R4dUnchained>
 __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
     using Q = Gg<T>;
 #ifdef R4D_EMU_HOST   /* tests/r4d_emu: the launch's dynamic LDS (no extern __shared__ on the host) */
@@ -1151,6 +1155,7 @@ __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
     __shared__ int s_nlive;
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     gg_load_table<T>(gg_smem);
+    if constexpr (CH::on) r4d_chain_wait();
     const void* tab = gg_smem;
     int* live = (int*)(gg_smem + A.live_off);
     float* xs = (float*)(gg_smem + A.x_off);
@@ -1247,6 +1252,7 @@ __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
             }
         }
     }
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 /* r4d_ds41_ggml_mr.hip (the decode band's multi-row form) includes this file up to here with
@@ -3458,7 +3464,7 @@ long long gg_xbuf(int xm, long long K, int* xlm, int* xr, int* kc) {
 bool gg_inner1(const RadTensor* t) { return t->rank < 2 || t->shape[t->rank - 1] == 1 || t->stride[t->rank - 1] == 1; }
 bool gg_al16(const void* p, long long ld) { return ((uintptr_t)p & 15u) == 0 && ld % 8 == 0; }
 
-template <int T>
+template <int T, class CH = R4dUnchained>
 int gg_launch_gemv_t(RadStream s, int rpw, bool moe, bool f32out, const GgGemvArgs& A, unsigned grid,
                      unsigned lds) {
     if (moe) {
@@ -3468,12 +3474,12 @@ int gg_launch_gemv_t(RadStream s, int rpw, bool moe, bool f32out, const GgGemvAr
     }
     if (f32out) {
         if (rpw == 2 && T != GG_F32)
-            return R4D_EMIT(s, (gg_gemv_kernel<T, (T == GG_F32 ? 1 : 2), false, float>), dim3(grid), dim3(kGgThreads), lds, A);
-        return R4D_EMIT(s, (gg_gemv_kernel<T, 1, false, float>), dim3(grid), dim3(kGgThreads), lds, A);
+            return R4D_EMIT(s, (gg_gemv_kernel<T, (T == GG_F32 ? 1 : 2), false, float, CH>), dim3(grid), dim3(kGgThreads), lds, A);
+        return R4D_EMIT(s, (gg_gemv_kernel<T, 1, false, float, CH>), dim3(grid), dim3(kGgThreads), lds, A);
     }
     if (rpw == 2 && T != GG_F32)
-        return R4D_EMIT(s, (gg_gemv_kernel<T, (T == GG_F32 ? 1 : 2), false, uint16_t>), dim3(grid), dim3(kGgThreads), lds, A);
-    return R4D_EMIT(s, (gg_gemv_kernel<T, 1, false, uint16_t>), dim3(grid), dim3(kGgThreads), lds, A);
+        return R4D_EMIT(s, (gg_gemv_kernel<T, (T == GG_F32 ? 1 : 2), false, uint16_t, CH>), dim3(grid), dim3(kGgThreads), lds, A);
+    return R4D_EMIT(s, (gg_gemv_kernel<T, 1, false, uint16_t, CH>), dim3(grid), dim3(kGgThreads), lds, A);
 }
 
 template <int T>
@@ -3490,8 +3496,11 @@ int gg_launch_tiled_t(RadStream s, int bm, bool moe, bool f32out, const GgTiledA
 }
 
 int gg_launch_gemv(RadStream s, int ty, int rpw, bool moe, bool f32out, const GgGemvArgs& A,
-                   unsigned grid, unsigned lds) {
-#define GG_CALL_GEMV(T) gg_launch_gemv_t<T>(s, rpw, moe, f32out, A, grid, lds)
+                   unsigned grid, unsigned lds, bool chain = false) {
+    /* The chained form for the dense decode band only (moe_gemm_ggml's experts stay plain). */
+#define GG_CALL_GEMV(T)                                                                            \
+    (chain && !moe ? gg_launch_gemv_t<T, r4dchain>(s, rpw, moe, f32out, A, grid, lds)              \
+                   : gg_launch_gemv_t<T>(s, rpw, moe, f32out, A, grid, lds))
     switch (ty) {
     case GG_Q8_0: return GG_CALL_GEMV(GG_Q8_0);
     case GG_Q5_K: return GG_CALL_GEMV(GG_Q5_K);
@@ -3668,6 +3677,10 @@ int gg_weight2(const RadTensor* w, const GgType* gt, long long N, long long K, i
 /* r4d_ggml_wmma.hip: the decode band over IQ2_XXS and Q8_0 with the bf16 WMMA; 1 = not served. */
 extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
                                   void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s);
+/* ... and with `chain` nonzero its chained form (r4d_chain.h) where the call is one 16-row pass. */
+extern "C" int r4d_ggml_wmma_gemm_ch(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
+                                     void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s,
+                                     int chain);
 extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long long w_ld, long long w_es,
                                  const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
                                  int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
@@ -3700,11 +3713,15 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
      * (decode, a speculative verify pass and a short prefill agree); the tiled kernel sums in
      * another order. */
     (void)gemv;
+    /* The chained forms (r4d_chain.h) where the engine resolved the row with `chain` and the step
+     * is a decode-sized one: the same kernels' arithmetic, the launch gap between dependent ones
+     * replaced by a wait in their prologue. */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
     /* IQ2_XXS and Q8_0 over the whole decode band: the bf16 WMMA of r4d_ggml_wmma.hip (exact
      * products, a sum order that depends on K alone, so a row keeps its bits at every M here). */
     if (M <= kGgDecodeRows && x_al && (ty == GG_IQ2_XXS || ty == GG_Q8_0)) {
-        const int wr = r4d_ggml_wmma_gemm(ty == GG_IQ2_XXS, w->data, w_ld, x->data, x_ld, y->data, y_ld,
-                                          logits ? 1 : 0, (int)M, (int)N, (int)K, s);
+        const int wr = r4d_ggml_wmma_gemm_ch(ty == GG_IQ2_XXS, w->data, w_ld, x->data, x_ld, y->data, y_ld,
+                                          logits ? 1 : 0, (int)M, (int)N, (int)K, s, chain ? 1 : 0);
         if (wr != 1) return wr;
     }
     if (M <= kGgDecodeRows) {
@@ -3713,7 +3730,7 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
          * same bits. */
         if (r4d_gg_mr_on()) {
             const R4dGgMrCall c{ ty, logits, (const uint16_t*)x->data, x_ld, x_al, (const uint8_t*)w->data, w_ld,
-                                 y->data, y_ld, (int)M, (int)N, (int)K };
+                                 y->data, y_ld, (int)M, (int)N, (int)K, chain ? 1 : 0 };
             const int mr = r4d_gg_mr_gemm(s, c);
             if (mr != R4D_GG_MR_DECLINE) return mr;
         }
@@ -3733,7 +3750,7 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
         /* A block per row group, not capped: a decode pass over more blocks is faster than one capped at 256
          * blocks, and a cap of 64 is clearly slower. The rows are independent, so the bits do not change. */
         const unsigned grid = (unsigned)nrg;
-        return gg_launch_gemv(s, ty, rpw, false, logits, A, grid, (unsigned)lds);
+        return gg_launch_gemv(s, ty, rpw, false, logits, A, grid, (unsigned)lds, chain);
     }
     GgTiledArgs A{};
     A.x = (const uint16_t*)x->data; A.x_ld = x_ld;

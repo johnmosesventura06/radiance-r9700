@@ -30,6 +30,7 @@
 // is libref's). The decode band keeps the exact kernels, so speculative verify reproduces decode.
 #include "r4d.h"
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
@@ -1133,7 +1134,9 @@ __device__ __forceinline__ uint4 ds_tile_cvt(uint4 r, uint32_t s, int lc, bool f
     return f8 ? x : r;
 }
 
-template <int HG, int NT, int DPT, int P, bool PVD, bool LF8>
+/* CH r4dchain is the chained form (r4d_chain.h): the wait before the row's keys and query are read,
+ * one add a block after the last store (no block returns early); the same arithmetic. */
+template <int HG, int NT, int DPT, int P, bool PVD, bool LF8, class CH = R4dUnchained>
 __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
     constexpr int D = kDsAttnD, NW = NT / 32, NCG = D / DPT, TK = NT / 64;
     constexpr int NHP = (NT / NCG) < HG ? (NT / NCG) : HG;   /* head parts in PV */
@@ -1160,6 +1163,7 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
     const int hmax = min(HG, a.H - hg0);
     const long m = blockIdx.y;
     const uint16_t* zero = kDsZeroKey;
+    if constexpr (CH::on) r4d_chain_wait();
 
     /* ---- the row's keys, in libref's order: the window, then the selections */
     {
@@ -1379,6 +1383,7 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
             }
         }
     }
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 /* ================================================================== attn_sparse_sink on WMMA
@@ -1970,12 +1975,15 @@ int attn_emit(RadStream stream, const DsAttnArgs& s, unsigned gz) {
 }
 
 template <int HG, int NT, int DPT, bool PVD, bool LF8>
-int attn_dec_go(RadStream stream, const DsAttnArgs& s) {
+int attn_dec_go(RadStream stream, const DsAttnArgs& s, bool chain) {
     constexpr int P = 4;                                /* key tiles in flight in PV */
     const int nkq = (s.nk + 31) / 32 * 32;
     const long lds = ds_dec_lds(nkq, HG, PVD ? 0 : NT).total;
     if (lds > 65536) return RAD_E_UNSUPPORTED;
     const dim3 grid((unsigned)((s.H + HG - 1) / HG), (unsigned)s.M);
+    if (chain)
+        return R4D_EMIT(stream, (ds41_attn_dec_kernel<HG, NT, DPT, P, PVD, LF8, r4dchain>), grid, dim3(NT),
+                        (uint32_t)lds, s);
     return R4D_EMIT(stream, (ds41_attn_dec_kernel<HG, NT, DPT, P, PVD, LF8>), grid, dim3(NT), (uint32_t)lds, s);
 }
 
@@ -1984,7 +1992,7 @@ int attn_dec_go(RadStream stream, const DsAttnArgs& s) {
  * at its band than the scalar kernel (by several times at one row). On an LDS refusal (long rows),
  * the next smaller form; the one-head form takes every row this op accepts. */
 template <bool LF8>
-int attn_dec_emit(RadStream stream, const DsAttnArgs& s) {
+int attn_dec_emit(RadStream stream, const DsAttnArgs& s, bool chain) {
     if (s.M > 65535 || (s.H + 0L) > 65535L * 8) return RAD_E_UNSUPPORTED;
     const long hr = (long)s.M * s.H;
     int c = hr <= 32 ? 0 : (hr <= 64 ? 1 : (hr <= 128 ? 2 : (hr <= 256 ? 3 : 4)));
@@ -1998,21 +2006,21 @@ int attn_dec_emit(RadStream stream, const DsAttnArgs& s) {
         int rc = RAD_E_UNSUPPORTED;
         if constexpr (LF8) {
             switch (c) {
-                case 4: rc = attn_dec_go<8, 512, 2, false, true>(stream, s); break;
-                case 5: rc = attn_dec_go<4, 512, 2, false, true>(stream, s); break;
-                case 6: rc = attn_dec_go<2, 512, 2, false, true>(stream, s); break;
-                case 7: rc = attn_dec_go<1, 512, 2, false, true>(stream, s); break;
+                case 4: rc = attn_dec_go<8, 512, 2, false, true>(stream, s, chain); break;
+                case 5: rc = attn_dec_go<4, 512, 2, false, true>(stream, s, chain); break;
+                case 6: rc = attn_dec_go<2, 512, 2, false, true>(stream, s, chain); break;
+                case 7: rc = attn_dec_go<1, 512, 2, false, true>(stream, s, chain); break;
                 default: break;
             }
         } else {
             switch (c) {
-                case 0: rc = attn_dec_go<1, 1024, 2, true, false>(stream, s); break;
-                case 1: rc = attn_dec_go<2, 1024, 2, true, false>(stream, s); break;
-                case 2: rc = attn_dec_go<4, 1024, 2, true, false>(stream, s); break;
-                case 3: rc = attn_dec_go<8, 1024, 2, true, false>(stream, s); break;
-                case 4: rc = attn_dec_go<8, 512, 2, false, false>(stream, s); break;
-                case 5: rc = attn_dec_go<4, 512, 2, false, false>(stream, s); break;
-                case 6: rc = attn_dec_go<2, 512, 2, false, false>(stream, s); break;
+                case 0: rc = attn_dec_go<1, 1024, 2, true, false>(stream, s, chain); break;
+                case 1: rc = attn_dec_go<2, 1024, 2, true, false>(stream, s, chain); break;
+                case 2: rc = attn_dec_go<4, 1024, 2, true, false>(stream, s, chain); break;
+                case 3: rc = attn_dec_go<8, 1024, 2, true, false>(stream, s, chain); break;
+                case 4: rc = attn_dec_go<8, 512, 2, false, false>(stream, s, chain); break;
+                case 5: rc = attn_dec_go<4, 512, 2, false, false>(stream, s, chain); break;
+                case 6: rc = attn_dec_go<2, 512, 2, false, false>(stream, s, chain); break;
                 default: break;
             }
         }
@@ -2153,7 +2161,8 @@ int attn_body(const RadArgs* a, RadStream stream) {
      * in the same order, so the bits do not depend on it. */
     const long rows = s.M;
     if (rows <= kWmRows) {
-        const int rc = lf8 ? attn_dec_emit<true>(stream, s) : attn_dec_emit<false>(stream, s);
+        const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
+        const int rc = lf8 ? attn_dec_emit<true>(stream, s, chain) : attn_dec_emit<false>(stream, s, chain);
         if (rc != RAD_E_UNSUPPORTED) return rc;
     }
     return lf8 ? attn_scalar_emit<true>(stream, s) : attn_scalar_emit<false>(stream, s);

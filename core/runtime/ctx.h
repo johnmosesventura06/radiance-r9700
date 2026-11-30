@@ -40,6 +40,8 @@ namespace rad {
 
 class Registry;
 struct XpState;
+struct CtState;
+struct Ct8State;
 struct XpLayer;
 
 typedef void (*ArchStepFn)(RadCtx*, const RadBatch*);
@@ -335,6 +337,18 @@ public:
             return nullptr;
         return route_dev_ + (int64_t)layer * route_n_expert_;
     }
+    /* rad_route_ahead: a layer's predicted experts, kept by layer; false when none was reported. */
+    int  route_ahead_report(int layer, const RouteAheadInfo& r) {
+        if (layer < 0 || layer > 4096 || !r.ids || r.k <= 0 || r.rows_cap <= 0) return RAD_E_INVAL;
+        if ((size_t)layer >= ahead_.size()) ahead_.resize((size_t)layer + 1);
+        ahead_[(size_t)layer] = r;
+        return RAD_OK;
+    }
+    bool route_ahead(int layer, RouteAheadInfo* out) const {
+        if (layer < 0 || (size_t)layer >= ahead_.size() || !ahead_[(size_t)layer].ids) return false;
+        *out = ahead_[(size_t)layer];
+        return true;
+    }
     /* How many layers report routing (the heat engine's sweep). Zero on a dense model. */
     int               n_route_layers() const { return (int)route_.size(); }
     int64_t           route_n_expert() const { return route_n_expert_; }
@@ -345,6 +359,37 @@ public:
      * calls are no-ops. */
     void xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
+    /* The CPU tail (cputail.h): host-pool experts computed on the CPU at decode. ct_open at
+     * bringup under RADIANCE_CPU_TAIL=1, after placement has made its pinned pools. ct_post
+     * returns 1 when it issued its kernel, and the block must then issue ct_merge. */
+    void ct_open(const uint64_t* lo, const uint64_t* hi, int n);
+    void ct_close();
+    /* ct_post's look at (op, operand 1)'s table of the n weights from `first`, ahead of the
+     * layer's file stager trigger: the device array as the residency has it now, with an entry
+     * that has no pointer yet (a file-tier unit not staged) written null and left pending for the
+     * GEMM's own refresh. Recorded on a tape (kTapeCtTable). 1 when done, 0 when the table is not
+     * bound yet. Works with the tail off too (tests). */
+    int  ct_refresh_tables(rad_op op, rad_weight first, int64_t n);
+    bool ct_on() const { return ct_ != nullptr; }
+    int  ct_post(const RadCpuTail* d);
+    /* The int8 CPU tail (cputail8.h, 2.1's): opened beside the GGUF one under RADIANCE_CPU_TAIL=1;
+     * each starts its workers when a layer of its form first binds. */
+    void ct8_open(const uint64_t* lo, const uint64_t* hi, int n);
+    void ct8_close();
+    bool ct8_on() const { return ct8_ != nullptr; }
+    int  ct8_post(const RadCpuTail8* d);
+    int  ct8_merge(rad_buf edn, int64_t n_embd);
+    void ct8_kick();
+    void ct8_idle();
+    void ct8_poll();
+    int  ct_merge(const RadCpuTail* d);
+    /* Once a step is issued (run_step): keeps the workers polling. */
+    void ct_kick();
+    /* From the step loop's idle branch: nothing is issued or in flight, the workers may sleep. */
+    void ct_idle();
+    /* After each step's collect: logs a WARN per merge that ran past the watchdog (the card
+     * recomputed its experts) and an ERR when the tail switched itself off. */
+    void ct_poll();
     int  xp_predict(const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);
     int  xp_mark();
     int  xp_step(int layer);
@@ -592,7 +637,10 @@ private:
      * differing dispatch. */
     enum TapeKind : uint8_t { kTapePlay = 0, kTapeTable = 1, kTapeHost = 2, kTapeRoute = 3,
                               kTapeXp = 4, kTapeXpMark = 5, kTapeXpStep = 6,
-                              kTapeKvStage = 7, kTapeKvStageAfter = 8 };
+                              kTapeKvStage = 7, kTapeKvStageAfter = 8,
+                              kTapeStage = 9, kTapeStageAfter = 10,
+                              kTapeCtTable = 11,     /* the CPU tail's early refresh (cputail.cpp) */
+                              kTapeStageMark = 12 }; /* rad_stage_mark (Ctx::stage_mark) */
     /* A prefetch call (Ctx::xp_predict), run again where the pass made it. */
     struct TapeXp {
         RadPrefetchNext next{};
@@ -657,6 +705,7 @@ private:
     static constexpr size_t  kTapes      = 48;     /* recorded passes kept, least recently used out */
     static constexpr int64_t kAuditPlays = 1024;
 
+    std::vector<RouteAheadInfo> ahead_;      /* by layer: rad_route_ahead */
     std::vector<PassTape> tapes_;
     uint64_t              tape_clock_ = 0;
     /* Keys seen once, and keys recorded once and not yet verified. */
@@ -686,6 +735,13 @@ private:
         return rc;
     }
     void     tape_drop(PassTape& t);
+    /* The stager's hook before (or after) op h on the current lane, and the residency sync it may
+     * ask for: Ctx::issue's call, and a played kTapeStage step's. */
+    int      stage_hook(rad_op h, bool after);
+public:
+    /* rad_stage_mark: the stager's early-drain hint for `layer` (OpStager::mark). */
+    int      stage_mark(int layer);
+private:
     static bool tapes_agree(const PassTape& a, const PassTape& b, std::string* why);
     bool     tape_seen(uint64_t key);           /* true the second time a key is asked about */
     /* A routed layer's report. `copy` false runs only the host bookkeeping, as a replay does; the
@@ -772,6 +828,21 @@ private:
 
     /* The expert prefetch's state (xp_state.h), null while it is off. */
     std::unique_ptr<XpState> xp_;
+    /* The CPU tail's state (cputail_state.h), null while it is off. */
+    std::unique_ptr<CtState> ct_;
+    std::unique_ptr<Ct8State> ct8_;
+    void ct8_free(Ct8State& x);
+    bool ct8_bind(int layer, const RadCpuTail8& d);
+    int  ct8_refresh_slot(int32_t slot);
+    /* Set by ct_post when a layer's GEMM table does not exist yet (its first issue is later in this
+     * pass): the pass goes on the card whole, but the next issue of the same key will hand experts to
+     * the CPU, so run_pass keeps no recording made under it (the audit would see other stretches). */
+    bool ct_unready_ = false;
+    void ct_free(CtState& x);
+    bool ct_bind(int layer, const RadCpuTail& d);
+    WeightTable* ct_table(rad_op op, rad_weight first, int64_t n);
+    int  ct_refresh(rad_op op, WeightTable& t);
+    int  ct_refresh_live(WeightTable& t);
     void xp_free(XpState& x);
     void xp_serve(XpState& x);
     void xp_judge(XpState& x);

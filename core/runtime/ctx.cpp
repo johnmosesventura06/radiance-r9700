@@ -6,6 +6,8 @@
 #include "kvstream/bind.h"
 #include "kvstream/stage.h"
 #include "xp_state.h"
+#include "cputail_state.h"
+#include "cputail8_state.h"
 #include "../device/device.h"
 
 #include <algorithm>
@@ -74,6 +76,8 @@ void Ctx::shutdown() {
         fatal("refusing to free a runtime context whose compute streams did not drain");
     oracle_close();
     xp_close();
+    ct_close();
+    ct8_close();
     row_prefetch_done();
     rowpf_worker_.reset();   /* joins the read-ahead helper, if one started */
     /* Teardown sync, before freeing memory the streams may still use: the routing staging is the
@@ -847,8 +851,8 @@ const int32_t* Ctx::route_counts_device(int layer, int64_t* n_expert) const {
         if (!route_transient_noted_) {
             route_transient_noted_ = true;
             RAD_WARN("rank %d: layer %d reports its routing counts in a transient buffer, so the "
-                     "file stager reads its routed experts whole; declare the counts "
-                     "RAD_BUF_PERSIST", rank_, layer);
+                     "file stager reads every routed layer's file-tier experts whole, on every "
+                     "step, decode included; declare the counts RAD_BUF_PERSIST", rank_, layer);
         }
         return nullptr;
     }
@@ -1369,6 +1373,15 @@ int Ctx::play_pass(PassTape& t) {
             }
             break;
         }
+        case kTapeCtTable: {
+            WeightTable& wt = wtabs_[(size_t)st.a];
+            if (wt.full || !wt.pend.empty()) {
+                lane_ = st.lane;
+                rc = ct_refresh_live(wt);
+                lane_ = l0;
+            }
+            break;
+        }
         case kTapeHost: {
             TapeHost& th = t.host[(size_t)st.a];
             lane_ = st.lane;
@@ -1420,6 +1433,19 @@ int Ctx::play_pass(PassTape& t) {
             rc = kvstage_run(this, st.a, st.b, st.kind == kTapeKvStageAfter);
             lane_ = l0;
             break;
+        case kTapeStage:
+        case kTapeStageAfter:
+            /* The stager's hook at op st.a, as the recording ran it (Ctx::issue). A pass is
+             * played only while the stager is armed and says it may be (run_pass). */
+            lane_ = st.lane;
+            rc = stage_hook((rad_op)st.a, st.kind == kTapeStageAfter);
+            lane_ = l0;
+            break;
+        case kTapeStageMark:
+            lane_ = st.lane;
+            rc = stager_ ? stager_->mark(st.a, cur_stream()) : RAD_OK;
+            lane_ = l0;
+            break;
         }
         if (rc < 0) {
             if (step_status_ >= 0) step_status_ = rc;
@@ -1450,8 +1476,13 @@ int Ctx::play_pass(PassTape& t) {
 int Ctx::run_pass(const RadBatch* b) {
     const auto bump = [](std::atomic<int64_t>& c) { c.fetch_add(1, std::memory_order_relaxed); };
     scratch_cur_[0] = scratch_cur_[1] = 0;
-    /* A pass the stager armed for is issued live: see runtime/stager.h. */
-    if (!tape_on_ || staging_) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
+    /* A pass the stager armed for is issued live, unless it says the pass may be played with its
+     * hooks as host steps: see runtime/stager.h. */
+    if (!tape_on_ || (staging_ && !stager_->tape_ok())) {
+        bump(pc_unkeyed_);
+        arch_step_(this, b);
+        return RAD_OK;
+    }
     const uint64_t key = pass_key(b);
     if (key == 0) { bump(pc_unkeyed_); arch_step_(this, b); return RAD_OK; }
     if (std::find(tape_refused_.begin(), tape_refused_.end(), key) != tape_refused_.end()) {
@@ -1505,7 +1536,16 @@ int Ctx::run_pass(const RadBatch* b) {
 
     bump(pc_recorded_);
     PassTape nt;
+    ct_unready_ = false;
     if (!record_pass(b, key, &nt)) return RAD_OK;
+    if (ct_unready_) {
+        /* The CPU tail met a GEMM table its first issue had not made yet (cputail.cpp ct_post):
+         * the next issue posts where this one did not, so this recording is not the pass's. The
+         * pass ran; record it at its next sighting. */
+        ct_unready_ = false;
+        tape_drop(nt);
+        return RAD_OK;
+    }
     nt.used = ++tape_clock_;
     if (tapes_.size() < kTapes) {
         tapes_.push_back(std::move(nt));
@@ -1520,6 +1560,8 @@ int Ctx::run_pass(const RadBatch* b) {
 
 int Ctx::run_step(const RadBatch* b) {
     if (!b) return RAD_E_INVAL;
+    if (ct_) ct_kick();
+    if (ct8_) ct8_kick();
     if (!arch_step_) {
         RAD_WARN("Ctx::run_step: no architecture step function was installed");
         return RAD_E_STATE;

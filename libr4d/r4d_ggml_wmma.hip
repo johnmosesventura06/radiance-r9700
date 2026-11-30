@@ -17,6 +17,7 @@
 // blocks 2h, 2h+1 (68 bytes) and hands the other half its k-half words. An int8 becomes bf16 by a
 // magic-number float (2^23 + v + 128, minus 2^23 + 128), exact.
 #include "r4d.h"
+#include "r4d_chain.h"
 #include "r4d_emit.h"
 
 #include <hip/hip_bf16.h>
@@ -292,10 +293,13 @@ __device__ __forceinline__ v4f dec8_q8(unsigned lo, unsigned hi) {   // 8 int8 (
     u4 o; o.x = bf_pair(lo, 0); o.y = bf_pair(lo, 2); o.z = bf_pair(hi, 0); o.w = bf_pair(hi, 2);
     return __builtin_bit_cast(v4f, o);
 }
-template <int MT, int MR, typename OT>
+/* CH r4dchain: the chained form (r4d_chain.h), the wait before the first load and one add a block
+ * at the end (no block returns early); the same arithmetic. */
+template <int MT, int MR, typename OT, class CH = R4dUnchained>
 __global__ __launch_bounds__(KW * 32) void q8w_kernel(const uint8_t* __restrict__ W,
         const __hip_bfloat16* __restrict__ x, long x_ld, OT* __restrict__ y, long y_ld, int M, int N, int K) {
     __shared__ float sP[KW][MT][16][16];
+    if constexpr (CH::on) r4d_chain_wait();
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
     const int c = lane & 15, h = lane >> 4;
@@ -381,12 +385,13 @@ __global__ __launch_bounds__(KW * 32) void q8w_kernel(const uint8_t* __restrict_
         if constexpr (sizeof(OT) == 4) y[(size_t)m * y_ld + blockIdx.x * 16 + cc] = sum;
         else y[(size_t)m * y_ld + blockIdx.x * 16 + cc] = __float2bfloat16(sum);
     }
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 /* Rows in passes of 16 (one 16-row token tile a launch): the weight is read once a pass. */
 template <typename OT>
 int launch(int iq2, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y, long y_ld, int M,
-           int N, int K, RadStream s) {
+           int N, int K, RadStream s, bool chain) {
     const int tpb = iq2 ? 8 / (K / 256 >= 8 ? 8 : K / 256 >= 4 ? 4 : K / 256 >= 2 ? 2 : 1) : 1;
     const dim3 g((unsigned)((N / 16 + tpb - 1) / tpb)), b(KW * 32);
     for (int m0 = 0; m0 < M; m0 += 16) {
@@ -396,7 +401,11 @@ int launch(int iq2, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y,
         int rc;
 #define GW_L(KER, MR) R4D_EMIT(s, (KER<1, MR, OT>), g, b, 0, w, xp, x_ld, yp, y_ld, Mp, N, K)
         if (iq2) rc = Mp == 1 ? GW_L(iq2w_kernel, 1) : Mp <= 2 ? GW_L(iq2w_kernel, 2) : Mp <= 4 ? GW_L(iq2w_kernel, 4) : GW_L(iq2w_kernel, 8);
+#define GW_C(MR) R4D_EMIT(s, (q8w_kernel<1, MR, OT, r4dchain>), g, b, 0, w, xp, x_ld, yp, y_ld, Mp, N, K)
+        else if (chain && M <= 16)  /* one pass: the chained form at the decode band (q8_0 only) */
+                 rc = Mp == 1 ? GW_C(1) : Mp <= 2 ? GW_C(2) : Mp <= 4 ? GW_C(4) : GW_C(8);
         else     rc = Mp == 1 ? GW_L(q8w_kernel, 1) : Mp <= 2 ? GW_L(q8w_kernel, 2) : Mp <= 4 ? GW_L(q8w_kernel, 4) : GW_L(q8w_kernel, 8);
+#undef GW_C
 #undef GW_L
         if (rc != RAD_OK) return rc;
     }
@@ -406,15 +415,20 @@ int launch(int iq2, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y,
 
 /* 1 when the shape is not served here (the caller runs its own kernel), else RAD_OK or an error.
  * w_ld: the weight's row bytes, which must be the blocks' (K / qk * block bytes). */
-extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
-                                  void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s) {
+extern "C" int r4d_ggml_wmma_gemm_ch(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
+                                     void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s,
+                                     int chain) {
     if (M < 1 || N < 16 || N % 16 || K < 256) return 1;
     if (iq2 ? (K % 256 || w_ld != (long long)(K / 256) * 66) : (K % 128 || w_ld != (long long)(K / 32) * 34)) return 1;
     if (((uintptr_t)w & 3u) || ((uintptr_t)x & 15u) || (x_ld & 7)) return 1;
     const uint8_t* wb = (const uint8_t*)w;
     const __hip_bfloat16* xb = (const __hip_bfloat16*)x;
-    if (f32out) return launch(iq2, wb, xb, (long)x_ld, (float*)y, (long)y_ld, M, N, K, s);
-    return launch(iq2, wb, xb, (long)x_ld, (__hip_bfloat16*)y, (long)y_ld, M, N, K, s);
+    if (f32out) return launch(iq2, wb, xb, (long)x_ld, (float*)y, (long)y_ld, M, N, K, s, chain != 0);
+    return launch(iq2, wb, xb, (long)x_ld, (__hip_bfloat16*)y, (long)y_ld, M, N, K, s, chain != 0);
+}
+extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
+                                  void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s) {
+    return r4d_ggml_wmma_gemm_ch(iq2, w, w_ld, x, x_ld, y, y_ld, f32out, M, N, K, s, 0);
 }
 
 /* moe_gemm_ggml over IQ2_XXS experts in the decode band; 1 = not served. W: experts back to back

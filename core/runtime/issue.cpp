@@ -547,18 +547,62 @@ int Ctx::issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         return issue_lora(h, opd, n_opd, n);
     }
     if (step_status_ < 0) return step_status_;
-    bool resync = false;
-    const int sb = stager_->before_op(h, cur_stream(), &resync);
-    if (sb < 0)
-        return abort_step_msg(h, sb, "the weight stager could not stage this op's weights");
-    if (resync) sync_residency();
+    /* A pass the stager lets the tape take (OpStager::tape_ok) calls it only at the ops it wants,
+     * and while recording as host steps, so a play runs exactly the hooks the recording ran. */
+    const bool taped = stager_->tape_ok();
+    if (!taped || stager_->wants(h)) {
+        int sb = RAD_OK;
+        if (taped && rec_) {
+            TapeStep st;
+            st.kind = kTapeStage;
+            st.a = (int32_t)h;
+            sb = tape_host(st, [&] { return stage_hook(h, false); });
+        } else {
+            sb = stage_hook(h, false);
+        }
+        if (sb < 0)
+            return abort_step_msg(h, sb, "the weight stager could not stage this op's weights");
+    }
     const int rc = issue_body(h, opd, n_opd, n);
     if (rc < 0) return rc;
-    const int sa = stager_->after_op(h, cur_stream());
-    if (sa < 0)
-        return abort_step_msg(h, sa, "the weight stager could not release this op's weights");
+    if (!taped || stager_->wants_after(h)) {
+        int sa = RAD_OK;
+        if (taped && rec_) {
+            TapeStep st;
+            st.kind = kTapeStageAfter;
+            st.a = (int32_t)h;
+            sa = tape_host(st, [&] { return stage_hook(h, true); });
+        } else {
+            sa = stage_hook(h, true);
+        }
+        if (sa < 0)
+            return abort_step_msg(h, sa, "the weight stager could not release this op's weights");
+    }
     if ((size_t)h < plans_.size() && plans_[h].lora_site >= 0) return issue_lora(h, opd, n_opd, n);
     return rc;
+}
+
+/* rad_stage_mark: on a pass the stager armed, its mark(layer) -- live, and on a pass it lets the
+ * tape take, as a host step every play runs again (kTapeStageMark). */
+int Ctx::stage_mark(int layer) {
+    if (!staging_ || !stager_ || step_status_ < 0) return RAD_OK;
+    if (rec_ && stager_->tape_ok()) {
+        TapeStep st;
+        st.kind = kTapeStageMark;
+        st.a = (int32_t)layer;
+        return tape_host(st, [&] { return stager_->mark(layer, cur_stream()); });
+    }
+    return stager_->mark(layer, cur_stream());
+}
+
+int Ctx::stage_hook(rad_op h, bool after) {
+    if (!stager_) return RAD_OK;
+    if (after) return stager_->after_op(h, cur_stream());
+    bool resync = false;
+    const int sb = stager_->before_op(h, cur_stream(), &resync);
+    if (sb < 0) return sb;
+    if (resync) sync_residency();
+    return RAD_OK;
 }
 
 /* Runtime LoRA: the two ops the core appended for a targeted gemm, issued right behind it on the
@@ -1627,6 +1671,23 @@ int32_t* rad_route_counts(RadCtx* c, int layer, int64_t n_expert) {
     return c ? static_cast<rad::Ctx*>(c)->route_counts(layer, n_expert) : nullptr;
 }
 
+int rad_route_ahead(RadCtx* c, int layer, const int32_t* ids, int64_t rows_cap, int64_t k,
+                    int64_t expert_base, int64_t n_local) {
+    if (!c) return RAD_E_INVAL;
+    rad::RouteAheadInfo r;
+    r.ids = ids;
+    r.rows_cap = rows_cap;
+    r.k = k;
+    r.base = expert_base;
+    r.n_local = n_local;
+    return static_cast<rad::Ctx*>(c)->route_ahead_report(layer, r);
+}
+
+extern "C" int rad_stage_mark(RadCtx* c, int layer);   /* arch/common/rad_block_moe_q.h */
+int rad_stage_mark(RadCtx* c, int layer) {
+    return c ? static_cast<rad::Ctx*>(c)->stage_mark(layer) : RAD_E_INVAL;
+}
+
 int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows,
                         int64_t n_embd) {
     return c ? static_cast<rad::Ctx*>(c)->xp_predict(next, h, r0, rows, n_embd) : RAD_E_INVAL;
@@ -1636,6 +1697,24 @@ int rad_expert_prefetch_mark(RadCtx* c) {
 }
 int rad_expert_prefetch_step(RadCtx* c, int layer) {
     return c ? static_cast<rad::Ctx*>(c)->xp_step(layer) : RAD_E_INVAL;
+}
+int rad_cpu_tail_on(RadCtx* c) {
+    return c && static_cast<rad::Ctx*>(c)->ct_on() ? 1 : 0;
+}
+int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) {
+    return c ? static_cast<rad::Ctx*>(c)->ct_post(d) : 0;
+}
+int rad_cpu_tail_merge(RadCtx* c, const RadCpuTail* d) {
+    return c ? static_cast<rad::Ctx*>(c)->ct_merge(d) : RAD_E_INVAL;
+}
+int rad_cpu_tail8_on(RadCtx* c) {
+    return c && static_cast<rad::Ctx*>(c)->ct8_on() ? 1 : 0;
+}
+int rad_cpu_tail8_post(RadCtx* c, const RadCpuTail8* d) {
+    return c ? static_cast<rad::Ctx*>(c)->ct8_post(d) : 0;
+}
+int rad_cpu_tail8_merge(RadCtx* c, rad_buf edn, int64_t n_embd) {
+    return c ? static_cast<rad::Ctx*>(c)->ct8_merge(edn, n_embd) : RAD_E_INVAL;
 }
 
 void* rad_weight_ptr(RadCtx* c, rad_weight w) {

@@ -12173,6 +12173,23 @@ extern "C" int rad_kernel_chain(int i) {
         "sconv_res_bf16", "sconv_res_add_bf16",
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",
+        /* DeepSeek-V4.1's decode pass (r4d_ds41_*.hip): the GGUF-block GEMV in every decode form
+         * (stock, multi-row up to four rows, the Q8_0 WMMA), the hyper-connection mix and its
+         * fused collapse / post norms, the fused norm-rope-roundtrip and rope-roundtrip chains,
+         * the rotary rows, the cache entry store and pooling, the scored router, the sparse
+         * attention's decode kernel, the clamped SwiGLU and the compressor's f32 work list and
+         * tail store. Before these a pass ran 1468 dispatches of which 845 kept the barrier bit,
+         * almost none of them with a chained form; the experts' own GEMMs (moe_gemm_ggml, read
+         * over PCIe from the host pool) and the indexer's selection stay plain. */
+        "gemm_nt_ggml_qk256_gemv", "gemm_nt_ggml_qk32_gemv",
+        "gemm_nt_ggml_qk256_tiled", "gemm_nt_ggml_qk32_tiled",
+        "mhc_mix_bf16", "mhc_collapse_rmsnorm_bf16", "mhc_post_collapse_rmsnorm_bf16",
+        "rmsnorm_rope_roundtrip_fp8_bf16", "rmsnorm_rope_roundtrip_fp4_bf16",
+        "rope_rows_roundtrip_fp8_bf16", "rope_rows_roundtrip_fp4_bf16", "ds41_rope_rows_bf16",
+        "entry_store_bf16", "softmax_pool_bf16",
+        "router_scored_topk_f32", "router_scored_topk_vl_f32",
+        "ds41_attn_sparse_sink_d512_bf16", "swiglu_clamped_bf16",
+        "qsa_work_f32", "qsa_tail_store_f32",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;

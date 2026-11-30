@@ -210,7 +210,9 @@ __device__ __forceinline__ float mr_reduce(const float (&a)[H]) {
 template <int MT, int R>
 constexpr int mr_pd() { return MT * R >= 24 ? 1 : (MT * R >= 8 ? 2 : 4); }
 
-template <int T, int H, int R, int MT, typename OT>
+/* CH r4dchain is the chained form (r4d_chain.h): the wait before the first load, one add a block at
+ * the end (no block returns early). Instantiated for the decode forms (MT <= 4) only. */
+template <int T, int H, int R, int MT, typename OT, class CH = R4dUnchained>
 __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     using Q = Gg<T>;
     static_assert(H == 1 || H == 2 || H == 4 || H == 8, "row slots a wave");
@@ -221,6 +223,7 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     extern __shared__ __attribute__((aligned(16))) float mr_xs[];
     float* const xs = mr_xs;
 #endif
+    if constexpr (CH::on) r4d_chain_wait();
     const int lane = (int)threadIdx.x & 31, wave = (int)threadIdx.x >> 5, nw = (int)blockDim.x >> 5;
     const int g = lane / LPR, i = lane - g * LPR;
     const int nl = ((int)blockIdx.x * nw + wave) * (H * R) + g * R;   /* this lane's first weight row */
@@ -326,6 +329,7 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
             if (i == 0 && m < mc && n < A.N) gg_put((OT*)A.y + (long long)(m0 + m) * A.y_ld + n, v);
         }
     }
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 /* ------------------------------------------------------------------ forms
@@ -348,7 +352,18 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
 }
 
 template <int T, typename OT>
-int mr_launch_t(RadStream s, int H, int R, int MT, const GgMrArgs& A, dim3 grid, unsigned thr, unsigned lds) {
+int mr_launch_t(RadStream s, int H, int R, int MT, const GgMrArgs& A, dim3 grid, unsigned thr, unsigned lds,
+                bool chain = false) {
+#if !defined(R4D_GG_MR_W64) && !defined(R4D_EMU_HOST)
+    /* the chained forms at the decode heights (r4d_chain.h); a taller form launches plain */
+#define MR_CCASE(h, r, mt)                                                                                 \
+    if constexpr (mt <= 4)                                                                                 \
+        if (H == h && R == r && MT == mt) return R4D_EMIT(s, (gg_mr_kernel<T, h, r, mt, OT, r4dchain>), grid, dim3(thr), lds, A);
+    if (chain) { MR_FORMS(MR_CCASE) }
+#undef MR_CCASE
+#else
+    (void)chain;
+#endif
 #define MR_CASE(h, r, mt)                                                                                  \
     if (H == h && R == r && MT == mt) return R4D_EMIT(s, (gg_mr_kernel<T, h, r, mt, OT>), grid, dim3(thr), lds, A);
     MR_FORMS(MR_CASE)
@@ -357,7 +372,7 @@ int mr_launch_t(RadStream s, int H, int R, int MT, const GgMrArgs& A, dim3 grid,
 }
 
 int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, const GgMrArgs& A, dim3 grid, unsigned thr,
-              unsigned lds) {
+              unsigned lds, bool chain = false) {
 #ifdef R4D_EMU_HOST   /* tests/r4d_emu: f32 outputs at every type (a sharper order check than bf16's) */
     if (f32out) {
         switch (ty) {
@@ -370,9 +385,9 @@ int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, const GgMr
 #endif
     if (f32out) return ty == GG_Q6_K ? mr_launch_t<GG_Q6_K, float>(s, H, R, MT, A, grid, thr, lds) : R4D_GG_MR_DECLINE;
     switch (ty) {
-    case GG_Q5_K: return mr_launch_t<GG_Q5_K, uint16_t>(s, H, R, MT, A, grid, thr, lds);
-    case GG_Q6_K: return mr_launch_t<GG_Q6_K, uint16_t>(s, H, R, MT, A, grid, thr, lds);
-    case GG_Q8_0: return mr_launch_t<GG_Q8_0, uint16_t>(s, H, R, MT, A, grid, thr, lds);
+    case GG_Q5_K: return mr_launch_t<GG_Q5_K, uint16_t>(s, H, R, MT, A, grid, thr, lds, chain);
+    case GG_Q6_K: return mr_launch_t<GG_Q6_K, uint16_t>(s, H, R, MT, A, grid, thr, lds, chain);
+    case GG_Q8_0: return mr_launch_t<GG_Q8_0, uint16_t>(s, H, R, MT, A, grid, thr, lds, chain);
     default: return R4D_GG_MR_DECLINE;
     }
 }
@@ -515,7 +530,8 @@ int r4d_gg_mr_gemm(RadStream s, const R4dGgMrCall& c) {
         return r4d_gg_mr_launch_w64(s, c.ty, c.f32out, f.H, f.R, f.MT, &A, (unsigned)f.gx, (unsigned)f.gy, 32u * f.WN,
                                     f.lds);
 #endif
-    return mr_launch(s, c.ty, c.f32out, f.H, f.R, f.MT, A, dim3((unsigned)f.gx, (unsigned)f.gy), 32u * f.WN, f.lds);
+    return mr_launch(s, c.ty, c.f32out, f.H, f.R, f.MT, A, dim3((unsigned)f.gx, (unsigned)f.gy), 32u * f.WN, f.lds,
+                     c.chain != 0);
 }
 
 /* r4d_gg_mr_pin (bench / test hook, r4d_selftest --mrcheck / --perfmr): h 0 clears the pin (r4d_gg_mr_set
