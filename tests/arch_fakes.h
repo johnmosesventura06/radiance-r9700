@@ -181,6 +181,7 @@ struct RadCtx {
                                         own (rad_slot below) */
     std::vector<RecIssue> issues;
     std::vector<int>      routed_layers;
+    std::vector<const void*> routed_counts;   /* each report's RadRouting::expert_count */
     std::string           step_fail;
     int                   lane = 0;     /* where the next issue goes */
     std::vector<RecJoin>  joins;
@@ -609,8 +610,8 @@ extern "C" int             rad_ctx_wgp_count(RadCtx*) { return 32; }
 extern "C" RadStream       rad_stream(RadCtx* c)     { return (RadStream)c; }
 extern "C" int             rad_stream_sync(RadStream s) { (void)s; return RAD_OK; }
 extern "C" int rad_route_report(RadCtx* c, int layer, const RadRouting* r) {
-    (void)r;
     c->routed_layers.push_back(layer);
+    c->routed_counts.push_back(r ? (const void*)r->expert_count : nullptr);
     return RAD_OK;
 }
 extern "C" int rad_route_table(RadBuilder* b, rad_buf table) {
@@ -619,6 +620,17 @@ extern "C" int rad_route_table(RadBuilder* b, rad_buf table) {
     return RAD_OK;
 }
 /* No card-side histogram here, so a router writes and reports its own buffer. */
+/* Router-ahead's report: recorded, nothing reads it here. */
+extern "C" int rad_route_ahead(RadCtx* c, int layer, const int32_t* ids, int64_t rows_cap, int64_t k,
+                               int64_t expert_base, int64_t n_local) {
+    (void)c; (void)layer; (void)ids; (void)rows_cap; (void)k; (void)expert_base; (void)n_local;
+    return RAD_OK;
+}
+/* The early-drain hint: nothing stages here. */
+extern "C" int rad_stage_mark(RadCtx* c, int layer) {
+    (void)c; (void)layer;
+    return RAD_OK;
+}
 extern "C" int32_t* rad_route_counts(RadCtx* c, int layer, int64_t n_expert) {
     (void)c; (void)layer; (void)n_expert;
     return nullptr;
@@ -631,6 +643,12 @@ extern "C" int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_b
 }
 extern "C" int rad_expert_prefetch_mark(RadCtx* c) { (void)c; return RAD_OK; }
 extern "C" int rad_expert_prefetch_step(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
+extern "C" int rad_cpu_tail_on(RadCtx* c) { (void)c; return 0; }
+extern "C" int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) { (void)c; (void)d; return 0; }
+extern "C" int rad_cpu_tail_merge(RadCtx* c, const RadCpuTail* d) { (void)c; (void)d; return RAD_OK; }
+extern "C" int rad_cpu_tail8_on(RadCtx* c) { (void)c; return 0; }
+extern "C" int rad_cpu_tail8_post(RadCtx* c, const RadCpuTail8* d) { (void)c; (void)d; return 0; }
+extern "C" int rad_cpu_tail8_merge(RadCtx* c, rad_buf edn, int64_t n_embd) { (void)c; (void)edn; (void)n_embd; return RAD_OK; }
 /* Never dereferenced: a plugin passes these through to rad_route_report or offsets one into a raw
  * operand. Each handle gets its own 2^36-byte window above any user-space address, tagged by
  * kind in the top bits, so the step lint can map a raw operand inside a buffer back to that buffer

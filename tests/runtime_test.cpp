@@ -691,6 +691,63 @@ TEST(a_weight_table_resolves_only_the_entries_that_moved) {
     CHECK(v[2] == (void*)moved_expert);
 }
 
+/* The CPU tail's early look at a routed layer's table (Ctx::ct_refresh_tables, core/runtime/
+ * cputail.cpp), which runs ahead of the layer's file stager trigger. A file-tier expert that the
+ * last pass released is published null and has no pointer until the trigger stages it: the early
+ * refresh must write it null rather than refuse the step (a CPU-tail boot died there: "has
+ * no pointer at issue"), keep it pending, and leave the GEMM's own refresh after the trigger to
+ * patch the staged address. An expert the mover moved between steps is patched at once. */
+TEST(the_cpu_tails_early_refresh_leaves_an_unstaged_file_tier_entry_to_the_trigger) {
+    static uint16_t expert_bytes[4][32], moved_expert[32], staged[32];
+    Fixture f;
+    std::vector<rad_weight> w;
+    for (int e = 0; e < 4; ++e)
+        w.push_back(f.add_weight(("blk.0.e" + std::to_string(e)).c_str(), RAD_BF16, 8, 4,
+                                 expert_bytes[e]));
+    rad_buf x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_buf y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    rad_op  op = f.add_op("moe_gemm", "M", { 8192 }, { k_pre }, { "prefill" }, &g_moe_schema, w);
+    TableResidency res;
+    res.slot.assign(f.P.weights.size(), rad::WeightSlot{});
+    for (int e = 0; e < 4; ++e) res.slot[(size_t)w[(size_t)e]].ptr = expert_bytes[e];
+    CHECK_OK(f.start(&res));
+    void* tab = nullptr;
+    auto entries = [&]() {
+        std::vector<void*> v(4, nullptr);
+        CHECK_OK(rad_memcpy_async(v.data(), tab, 4 * sizeof(void*), f.ctx.stream()));
+        CHECK_OK(rad_stream_sync(f.ctx.stream()));
+        return v;
+    };
+    /* Before the table's first issue there is nothing to refresh: the pass stays on the card. */
+    CHECK_OK(f.step(4, 0, [&](Ctx& c) {
+        CHECK_EQ(c.ct_refresh_tables(op, w[0], 4), 0);
+        g_rec.clear();
+        RadOperand opd[3] = { RAD_B(x), RAD_WTAB(w[0], 4), RAD_B(y) };
+        CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
+        tab = g_rec[0].t[1].data;
+    }));
+    /* Between passes: expert 2 released to the file tier (null), expert 1 moved. */
+    res.move(w[2], nullptr);
+    res.move(w[1], moved_expert);
+    CHECK_OK(f.step(4, 1, [&](Ctx& c) {
+        CHECK_EQ(c.ct_refresh_tables(op, w[0], 4), 1);
+        std::vector<void*> v = entries();
+        CHECK(v[0] == (void*)expert_bytes[0]);
+        CHECK(v[1] == (void*)moved_expert);
+        CHECK(v[2] == nullptr);
+        CHECK(v[3] == (void*)expert_bytes[3]);
+        /* The trigger stages expert 2 and publishes it; the GEMM's own refresh picks it up. */
+        res.slot[(size_t)w[2]].ptr = staged;
+        g_rec.clear();
+        RadOperand opd[3] = { RAD_B(x), RAD_WTAB(w[0], 4), RAD_B(y) };
+        CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
+        v = entries();
+        CHECK(v[2] == (void*)staged);
+        CHECK(v[1] == (void*)moved_expert);
+    }));
+    f.ctx.shutdown();
+}
+
 /* An op's tables are patched together. A routed GEMM names a table a class of experts, and a pass
  * the stager armed for moves a few entries of each at every issue: the entries that moved go out
  * in one dispatch for the op, not one a table, as long as they fit a patch block; a second block

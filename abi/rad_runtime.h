@@ -1019,6 +1019,17 @@ int rad_route_report(RadCtx* c, int layer, const RadRouting* r);
  * buffer and reports that. */
 int32_t* rad_route_counts(RadCtx* c, int layer, int64_t n_expert);
 
+/* Router-ahead: `layer`'s routed experts as predicted from the PREVIOUS routed layer's router
+ * input (that layer's input rows through this layer's router, bias and scoring), for the file
+ * stager's next-layer prefetch and its hit-rate report. `ids` is a device buffer of at least
+ * [rows_cap, k] int32 model expert ids, each row best first, that a declared op rewrites on every
+ * pass of at most rows_cap rows before the previous layer's routed GEMMs; the pass's rows are its
+ * first rows. This rank holds experts [expert_base, expert_base + n_local). The pointer must stay
+ * valid for the context's life (a RAD_BUF_PERSIST buffer); reporting it once is enough, every pass
+ * is harmless. Only a prediction: nothing computed depends on it. */
+int rad_route_ahead(RadCtx* c, int layer, const int32_t* ids, int64_t rows_cap, int64_t k,
+                    int64_t expert_base, int64_t n_local);
+
 /* Next-layer expert prefetch, at decode. At its router input a routed layer names the next routed
  * layer; the core applies that layer's router to this layer's input rows, picks the experts it is
  * likeliest to route that sit in the pinned host pool, and copies them to the card while the rest
@@ -1055,6 +1066,47 @@ int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_buf h, int64
 int rad_expert_prefetch_mark(RadCtx* c);
 /* Ahead of `layer`'s routed GEMMs, on every routed layer of every pass. */
 int rad_expert_prefetch_step(RadCtx* c, int layer);
+
+/* The CPU tail (core/runtime/cputail.h, RADIANCE_CPU_TAIL=1): at a decode pass of a routed layer
+ * with IQ3_XXS or IQ2_XXS GGUF-block experts (`wtype_gu` / `wtype_dn`: 0 IQ3_XXS, 1 IQ2_XXS), the experts the step reads from the pinned host pool are
+ * computed on the CPU while the card computes the rest. rad_cpu_tail_post goes after the scatter
+ * and before the layer's first expert op; it returns 1 when it issued its kernel, and then
+ * rad_cpu_tail_merge (same descriptor) must follow the down GEMM. `op_gu` / `op_dn` are the
+ * grouped GEMMs whose operand 1 is the table of the rank's `n_reg` experts starting at `w_gu` /
+ * `w_dn`; `x` holds the pass's [rows, n_embd] bf16 input from row r0, `edn` the down GEMM's output
+ * in `sorted` order. */
+typedef struct RadCpuTail {
+    int32_t    layer;
+    int32_t    swiglu_step;
+    int64_t    r0, rows, top_k, n_reg, n_embd, n_ff;
+    double     swiglu_limit;
+    rad_op     op_gu, op_dn;
+    rad_weight w_gu, w_dn;
+    rad_buf    sorted, eoff, x, edn;
+    int32_t    wtype_gu, wtype_dn;
+} RadCpuTail;
+int rad_cpu_tail_on(RadCtx* c);
+int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);
+int rad_cpu_tail_merge(RadCtx* c, const RadCpuTail* d);
+
+/* The int8 CPU tail (core/runtime/cputail8.h, RADIANCE_CPU_TAIL=1; 2.1's tail): at a decode pass of
+ * a routed layer with int8 rotated experts (i8a8h, two parity classes), the experts the step reads
+ * from the pinned host pool are computed on the CPU while the card computes the rest.
+ * rad_cpu_tail8_post goes after the scatter and the routed input's quantiser and before the grouped
+ * GEMMs; it returns 1 when it issued its kernel, and then rad_cpu_tail8_merge must follow the down
+ * GEMM. `parts` is [n_reg * 4] by place: gate_up codes and scales, down codes and scales. `wq` are
+ * the two parity classes' widths on this rank, `wmax` the widest. The arrays must outlive the call. */
+typedef struct RadCpuTail8 {
+    int32_t           layer;
+    int32_t           pad;
+    int64_t           r0, rows, top_k, n_reg, n_embd, a_group;
+    int64_t           wq[2], wmax;
+    const rad_weight* parts;
+    rad_buf           sorted, eoff, aq, as;
+} RadCpuTail8;
+int rad_cpu_tail8_on(RadCtx* c);
+int rad_cpu_tail8_post(RadCtx* c, const RadCpuTail8* d);
+int rad_cpu_tail8_merge(RadCtx* c, rad_buf edn, int64_t n_embd);
 
 /* A weight's pointer, for the rare plugin-private kernel invoked outside the op vocabulary. Waits
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */

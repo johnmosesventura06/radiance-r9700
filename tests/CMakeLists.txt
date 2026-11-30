@@ -50,6 +50,11 @@ set(RAD_TESTS_WITH_LEGACY chatparse_test chatparse_gemma4_test chatparse_inkling
 # relayout_iqr_test holds the IQR relayout to the stored form r4d_iqr.h describes, so it also
 # compiles r4d_iqr_layout.cpp.
 set(RAD_TESTS_WITH_R4D_HOST relayout_parity_test r4d_ar_links_test relayout_iqr_test)
+
+# filetier_relay_test holds the file tier's relayout on read of GGUF-block experts to the load's: it
+# compiles libr4d's native-block layout hooks (host code; libquant's definition of the blocks is in
+# rad_core already).
+set(RAD_TESTS_WITH_DS41_LAYOUT filetier_relay_test)
 add_executable(r3d_moe_iqr_host r3d_moe_iqr_host.cpp ../libr3d/r3dh_moe_iqr_layout.cpp)
 target_link_libraries(r3d_moe_iqr_host PRIVATE radiance::abi)
 add_test(NAME r3d_moe_iqr_host COMMAND r3d_moe_iqr_host)
@@ -270,6 +275,10 @@ foreach(t ${RAD_TESTS})
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/tools/iface.cpp)
     target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})
     target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/tools)
+  elseif(n IN_LIST RAD_TESTS_WITH_DS41_LAYOUT)
+    add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr4d/r4d_ds41_ggml_layout.cpp)
+    target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d ${CMAKE_SOURCE_DIR}/libquant)
   elseif(n IN_LIST RAD_TESTS_WITH_R4D_HOST)
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr4d/r4d_layout.cpp
                             ${CMAKE_SOURCE_DIR}/libr4d/r4d_fp8_layout.cpp
@@ -485,7 +494,8 @@ endif()
 target_compile_definitions(quant_ggml_gpu_test PRIVATE
   RAD_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 if(RAD_HIP_FOUND)
-  foreach(n device_test mem_test place_test runtime_test quant_tcq_gpu_test glm_device_test quant_ggml_gpu_test)
+  foreach(n device_test mem_test place_test runtime_test quant_tcq_gpu_test glm_device_test quant_ggml_gpu_test
+            filetier_relay_test)
     add_test(NAME ${n}_card COMMAND ${n} -perf_)
     set_tests_properties(${n}_card PROPERTIES
       LABELS gpu
@@ -1268,6 +1278,18 @@ if(TARGET r4d_ggml_wmma_device_test)
     add_test(NAME r4d_ggml_wmma_device_test_card COMMAND r4d_ggml_wmma_device_test)
     set_tests_properties(r4d_ggml_wmma_device_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
       ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 600)
+  endif()
+endif()
+
+# swiglu_clamped / swiglu_step past 65535 rows (a 16K-token DeepSeek-V4.1 step's routed product is
+# 98304): the grid-stride rows against a double reference and their own bits as a separate op.
+if(TARGET r4d_swiglu_rows_device_test)
+  set_target_properties(r4d_swiglu_rows_device_test PROPERTIES ENABLE_EXPORTS ON)
+  if(TARGET libr4d)
+    add_dependencies(r4d_swiglu_rows_device_test libr4d)
+    add_test(NAME r4d_swiglu_rows_device_test_card COMMAND r4d_swiglu_rows_device_test)
+    set_tests_properties(r4d_swiglu_rows_device_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
+      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 300)
   endif()
 endif()
 

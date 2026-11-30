@@ -114,6 +114,14 @@ inline void moe_debug_weights(RadCtx* c_, int layer, int64_t top_k, rad_buf ids,
  * its `protect` list. */
 constexpr int64_t kMaxProtected = 8;
 
+/* Early drain (core/runtime/issue.cpp): `layer`'s routing (its counts, and the next layer's
+ * router-ahead) is written on the current stream, and the layer issues more work before its first
+ * expert op (its shared expert). A weight stager may start bringing the routing back to the host
+ * here, so its drain at the trigger overlaps that work instead of an idle card. Only an ordering
+ * hint: the stager reads the same counts either way; a recorded pass replays it as a host step.
+ * Declared here rather than in abi/rad_runtime.h so the kernel library does not rebuild for it. */
+extern "C" int rad_stage_mark(RadCtx* c, int layer);
+
 struct MoeQ {
     struct Config {
         /* Routed experts this rank owns. Equal to `n_expert_all` unless experts are split across
@@ -176,6 +184,17 @@ struct MoeQ {
         /* GLM routing (GlmRouter): sigmoid scores with a correction bias, top-k, `route_scale` on
          * the kept weights, which are then f32 in `ew`. */
         int     sigmoid_router = 0;
+        /* With `sigmoid_router` and a score: router-ahead (rad_route_ahead). This layer's router,
+         * bias and score applied to the PREVIOUS routed layer's router input, the top `ahead_k`
+         * kept, in the wire's ahead buffers; the previous layer issues it (`ahead_next`) and this
+         * layer reports it. 0: none. A prediction only: nothing computed reads it. */
+        int     ahead_k = 0;
+        /* Early shared arm: on a pass of at most kEarlyRows routed rows, the whole shared arm
+         * (gate, gate_up, quantiser, down) right behind the routing and rad_stage_mark, ahead of
+         * the routed gate_up, so a stager's drain of the routing at that op overlaps it instead of
+         * an idle card. The same ops on the same inputs (the arm's buffers are concurrent), so the
+         * same bits. 0: the arm stays beside the routed GEMMs. */
+        int     early_shared = 0;
         /* With `sigmoid_router`: the score function by name instead of the sigmoid
          * (GlmRouter::Config::score, router_scored_topk); null keeps the sigmoid. */
         const char* router_score = nullptr;
@@ -327,6 +346,9 @@ struct MoeQ {
         rad_buf ew      = 0;   /* [max_tok, top_k]      F32 for sigmoid_router, BF16 otherwise */
         rad_buf eoff    = 0;   /* [n_expert + 1]        i32 */
         rad_buf ecnt    = 0;   /* [n_expert]            i32 */
+        /* Router-ahead (Config::ahead_k): the next layer's logits, its predicted ids (a
+         * RAD_BUF_PERSIST [max_tok, ahead_k] i32, read by the core) and their weights. */
+        rad_buf ahead_logits = 0, ahead_ids = 0, ahead_ew = 0;
         /* Above 0, `ecnt` is the model's routing table (rad_route_table), [layers, ecnt_pitch],
          * and this block's counts are its row `layer`: the report then costs no copy and every
          * layer keeps its own counts. 0: `ecnt` is one row, which the layers sharing the wire
@@ -413,6 +435,7 @@ struct MoeQ {
      * which the shared arm's first stage then runs beside the router instead (pass()). */
     bool       gu_trellis = false;
     static constexpr int64_t kSharedFirstRows = 100;
+    static constexpr int64_t kEarlyRows = 64;
     /* The steps, by their rows [lo, hi], whose shared down projection is issued in front of the
      * routed down GEMM instead of behind it (pass()); hi 0, the default, keeps it behind on
      * every step. */
@@ -468,6 +491,11 @@ struct MoeQ {
      * handles its table entries hold and its place in the routing counts. Quantised experts only;
      * a layer without a description gets no prediction. */
     const MoeQ*           xp_next = nullptr;
+    /* Router-ahead: the next routed layer, whose ahead ops this one issues behind its own router
+     * (the architecture links them after declare); and this layer's own ahead ops. */
+    const MoeQ*           ahead_next = nullptr;
+    rad_op                op_ahead_project = 0, op_ahead_select = 0;
+    static constexpr int64_t kAheadRows = 64;   /* passes wider than this predict nothing */
     RadPrefetchNext         xp{};
     std::vector<rad_weight> xp_parts;
     std::vector<int32_t>    xp_count_at;
@@ -554,6 +582,17 @@ struct MoeQ {
     /* Per projection (gate_up, down), the GGUF type and its block along K of this layer's experts
      * under expert_ggml. */
     const char* ggml_ty[2] = { nullptr, nullptr };
+    /* The CPU tail (rad_cpu_tail_post, core/runtime/cputail.h): this layer's GGUF-block experts are
+     * IQ3_XXS or IQ2_XXS for each projection (ct_ty: kCtTyIq3 0 / kCtTyIq2 1), whole on their rank,
+     * gated SiLU. */
+    bool        ct_ok = false;
+    /* The int8 CPU tail (rad_cpu_tail8_post, core/runtime/cputail8.h): this layer's experts are int8
+     * rotated at i8a8h for both projections, two parity classes, none protected; its class widths
+     * and the four handles (gate_up codes and scales, down codes and scales) per place. */
+    bool        ct8_ok = false;
+    int64_t     ct8_wq[2] = { 0, 0 };
+    std::vector<rad_weight> ct8_parts;
+    int32_t     ct_ty[2] = { 0, 0 };
     int64_t     ggml_blk[2] = { 0, 0 };
     /* Per projection (gate_up, down) under expert_exl3: the op's dtype ("exl3k2" ...), codebook
      * ("mul1"), K and the codes plane's columns per element (1, or 2 for a half-bit pair plane),
@@ -1030,6 +1069,27 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         w_router = glm_router.projection;
         op_router = glm_router.op_project;
         op_topk = glm_router.op_select;
+        /* Router-ahead: this layer's projection and correction over the previous layer's router
+         * input (the shared wire's h.x), the same ops as its own pair at a wider top-k. */
+        if (c.ahead_k > 0 && c.router_score && !c.router_k && w.ahead_logits && w.ahead_ids &&
+            w.ahead_ew) {
+            const int64_t ar = std::min<int64_t>(c.rows, kAheadRows);
+            op_ahead_project = rw(b,
+                RAD_OP(b, "gemm_nt_f32",
+                       RAD_PARAMS(RAD_RANGE("M", 1, ar), RAD_INT("N", c.n_expert_all),
+                                  RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16")),
+                       RAD_WEIGHTS(glm_router.projection)),
+                { w.h.x }, { w.ahead_logits });
+            op_ahead_select = rw(b,
+                RAD_OP(b, "router_scored_topk",
+                       RAD_PARAMS(RAD_RANGE("M", 1, ar), RAD_INT("n_expert", c.n_expert_all),
+                                  RAD_INT("top_k", c.ahead_k), RAD_INT("norm", c.norm_topk),
+                                  RAD_F64("route_scale", c.route_scale),
+                                  RAD_STR("score", c.router_score), RAD_STR("dtype", "f32")),
+                       RAD_WEIGHTS(glm_router.correction)),
+                { w.ahead_logits }, { w.ahead_ids, w.ahead_ew });
+            if (!op_ahead_project || !op_ahead_select) op_ahead_project = op_ahead_select = 0;
+        }
     } else {
     op_router = rw(b, RAD_OP(b, "gemm_nt",
                       RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.n_expert_all),
@@ -1153,6 +1213,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             return RAD_E_INVAL;
         }
     }
+    ct8_wq[0] = wq[0];
+    ct8_wq[1] = wq[1];
     for (int q = 0; q < ncls; ++q)
         if (wq[q] % RAD_SCALE_GROUP || g.n_embd % RAD_SCALE_GROUP ||
             (split && qlo[q] % RAD_SCALE_GROUP)) {
@@ -1253,6 +1315,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     gu_trellis = fmt[0] == 11;
     const char* const edtype[2] = { a8 ? kServed8[fmt[0]] : kServed[fmt[0]],
                                     a8 && !down_codebook_fp8 ? kServed8[fmt[1]] : kServed[fmt[1]] };
+    ct8_ok = a8 && edtype[0] && edtype[1] && !std::strcmp(edtype[0], "i8a8h") &&
+             !std::strcmp(edtype[1], "i8a8h");
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
     auto span = [&](rad_weight h, int q, int64_t unit) -> int {
@@ -1336,6 +1400,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         op_dn = rw(b, grouped(1, g.n_embd, c.n_ff_exp, "sorted", w_dn.data()),
                    {w.eff.x, w.sorted, w.eoff}, {w.edn});
         if (!op_gu || !op_dn) return RAD_E_INVAL;
+        {
+            /* A projection the tail serves: 0 IQ3_XXS, 1 IQ2_XXS, -1 none. */
+            auto ct_type = [](const char* t) {
+                return !t ? -1 : !std::strcmp(t, "iq3_xxs") ? 0 : !std::strcmp(t, "iq2_xxs") ? 1 : -1;
+            };
+            ct_ty[0] = ct_type(ggml_ty[0]);
+            ct_ty[1] = ct_type(ggml_ty[1]);
+            ct_ok = gg && ne > 0 && gu == 2 && !c.ungated && ct_ty[0] >= 0 && ct_ty[1] >= 0;
+        }
     } else {
     /* ---- the runs (eight, or sixteen at four classes), declared as views class by class. */
     for (int q = 0; q < ncls; ++q)
@@ -1912,6 +1985,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                         RAD_NOWEIGHTS),
                     {w.x, w.h.x}, {w.x});
 
+    /* The int8 CPU tail's view of the layer, by place (2.1's MoeFP8 rule). Its post permutes
+     * `sorted`, so a gather that reads the scatter's inverse is not served. */
+    ct8_ok = ct8_ok && ncls == 2 && prot.empty() && !act_bf16() && !gu_trellis && n_reg > 0 &&
+             !gather_inv && ct8_wq[0] % RAD_SCALE_GROUP == 0 && ct8_wq[1] % RAD_SCALE_GROUP == 0;
+    if (ct8_ok) {
+        ct8_parts.assign((size_t)(n_reg * 4), 0);
+        for (int64_t s = 0; s < n_reg; ++s) {
+            ct8_parts[(size_t)(s * 4 + 0)] = w_gu[(size_t)s];
+            ct8_parts[(size_t)(s * 4 + 1)] = w_gus[(size_t)s];
+            ct8_parts[(size_t)(s * 4 + 2)] = w_dn[(size_t)s];
+            ct8_parts[(size_t)(s * 4 + 3)] = w_dns[(size_t)s];
+        }
+    }
     /* The layer as the prefetch sees it, indexed by model expert number (what the router ranks). */
     if (!c.sigmoid_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
         const int64_t na = c.n_expert_all;
@@ -2165,6 +2251,21 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt);
     }
 
+    /* Router-ahead: the next routed layer's router on this layer's router input, behind this
+     * layer's own routing so it is in place at this layer's first expert op, where the file
+     * stager's drain brings it back with the counts. Decode-sized passes only. */
+    if (ahead_next && ahead_next->op_ahead_select &&
+        rows <= std::min<int64_t>(ahead_next->c.rows, kAheadRows)) {
+        const MoeQ& an = *ahead_next;
+        RAD_ISSUE_N(c_, an.op_ahead_project, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_W(an.glm_router.projection),
+                    brow_slice(an.w.ahead_logits, 0, rows, an.c.n_expert_all));
+        RAD_ISSUE_N(c_, an.op_ahead_select, rows,
+                    brow_slice(an.w.ahead_logits, 0, rows, an.c.n_expert_all),
+                    RAD_W(an.glm_router.correction), brow_slice(an.w.ahead_ids, 0, rows, an.c.ahead_k),
+                    brow_slice(an.w.ahead_ew, 0, rows, an.c.ahead_k));
+    }
+
     /* The rotated quantisation of the input, when the experts are rotated and the caller did not
      * write it. Unrotated, the GEMM reads `h`'s pair. */
     const bool rot = c.expert_rot != 0;
@@ -2189,9 +2290,47 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     if (sh_first)
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
+    /* Config::early_shared: the stager's mark, then the whole shared arm, before the routed
+     * GEMMs (not with sh_first, which already moved the arm's first stage). */
+    const bool sh_early = shared && c.early_shared && !sh_first && rows * k <= kEarlyRows;
+    if (sh_early) {
+        (void)rad_stage_mark(c_, layer);
+        shared_up(c_, T, r0, rows,
+                  (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
+        if (!(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+        sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    }
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
     (void)rad_expert_prefetch_step(c_, layer);
+    /* The CPU tail: host-pool experts leave the GEMMs' rows and are computed on the CPU. */
+    RadCpuTail ctd{};
+    bool ct_posted = false;
+    if (ct_ok && !c.expert_exl3 && act_bf16() && rows <= 8 && rows * k <= 64 && !op_pgu &&
+        rad_cpu_tail_on(c_)) {
+        ctd.layer = layer;
+        ctd.swiglu_step = c.swiglu_step != 0;
+        ctd.r0 = r0; ctd.rows = rows; ctd.top_k = k; ctd.n_reg = ne;
+        ctd.n_embd = g.n_embd; ctd.n_ff = c.n_ff_exp;
+        ctd.swiglu_limit = c.swiglu_limit;
+        ctd.op_gu = op_gu; ctd.op_dn = op_dn; ctd.w_gu = w_gu[0]; ctd.w_dn = w_dn[0];
+        ctd.sorted = w.sorted; ctd.eoff = w.eoff; ctd.x = w.h.x; ctd.edn = w.edn;
+        ctd.wtype_gu = ct_ty[0]; ctd.wtype_dn = ct_ty[1];
+        ct_posted = rad_cpu_tail_post(c_, &ctd) > 0;
+    }
+    /* The int8 CPU tail: host-pool int8 experts leave the GEMMs' runs and are computed on the CPU. */
+    bool ct8_posted = false;
+    if (ct8_ok && !c.expert_exl3 && rows <= 16 && rows * k <= 256 && !op_pgu && !ct_posted &&
+        rad_cpu_tail8_on(c_)) {
+        RadCpuTail8 d8{};
+        d8.layer = layer;
+        d8.r0 = r0; d8.rows = rows; d8.top_k = k; d8.n_reg = n_reg;
+        d8.n_embd = g.n_embd; d8.a_group = gin_g;
+        d8.wq[0] = ct8_wq[0]; d8.wq[1] = ct8_wq[1]; d8.wmax = c.n_ff_exp;
+        d8.parts = ct8_parts.data();
+        d8.sorted = w.sorted; d8.eoff = w.eoff; d8.aq = gin_q; d8.as = gin_s;
+        ct8_posted = rad_cpu_tail8_post(c_, &d8) > 0;
+    }
     if (c.expert_exl3)
         issue_exl3(c_, op_gu, EXL3_GATE_UP, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                    brows(b_x3h, rows * k));
@@ -2222,12 +2361,13 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             brows(w.egu, rows * k), sp };
         rad_issue(c_, op_gu, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
     }
-    if (shared && !sh_first)
+    if (shared && !sh_first && !sh_early)
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
     if (!c.expert_exl3) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);   /* EXL3: inside gate_up */
-    if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+    if (shared && !sh_early && !(op_sh_gated && rows <= sh_gated_rows))
+        gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
      * but the card launches the arm only once every block of the routed GEMM is on it; at a
@@ -2239,7 +2379,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * delays that GEMM's launch (+0.38% a step), hence the lower bound. The arm's buffers are
      * excluded from sharing (declare), so the order is free. Qwen3.8-Flash-Next at tp 2 with
      * coupling, chain 1 / 2 / 3 (two / three / four rows): -0.28% / -0.21% / -0.25% a step. */
-    const bool sh_dn_first = shared && T >= sh_down_first_lo && T <= sh_down_first_hi;
+    const bool sh_dn_first = shared && !sh_early && T >= sh_down_first_lo && T <= sh_down_first_hi;
     if (sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     if (c.expert_exl3)
         issue_exl3(c_, op_dn, EXL3_DOWN, rows, brows(b_x3h, rows * k), brows(w.edn, rows * k));
@@ -2267,6 +2407,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             brows(w.edn, rows * k), sp };
         rad_issue(c_, op_dn, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
     }
+    if (ct_posted) (void)rad_cpu_tail_merge(c_, &ctd);
+    if (ct8_posted) (void)rad_cpu_tail8_merge(c_, w.edn, g.n_embd);
     /* This layer's streamed experts are consumed; the next layer's copies may start. */
     (void)rad_expert_prefetch_mark(c_);
     /* The protected experts, over the trailing offsets: the quantised down GEMM zeroed their
@@ -2282,7 +2424,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         RAD_ISSUE_N(c_, op_pdn, rows, brows(pff.x, rows * k), RAD_WTAB(w_pdn[0], np),
                     brows(w.sorted, rows * k), poff, brows(w.edn, rows * k));
     }
-    if (shared && !sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    if (shared && !sh_dn_first && !sh_early) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     /* The calibration tap reads the GEMMs' operands and writes nothing they touch, so it does not
      * change the model's output. */
     if (op_gram_gu && !calib_done) {
@@ -2468,6 +2610,10 @@ inline void MoeQ::route_report(RadCtx* c_) const {
     r.top_k         = c.top_k;
     r.n_expert      = c.n_expert;
     rad_route_report(c_, layer, &r);
+    if (op_ahead_select)
+        (void)rad_route_ahead(c_, layer, (const int32_t*)rad_buf_ptr(c_, w.ahead_ids),
+                              std::min<int64_t>(c.rows, kAheadRows), c.ahead_k, c.expert_base,
+                              c.n_expert);
 }
 
 }  /* namespace arch */
