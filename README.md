@@ -145,6 +145,11 @@ Measured and dropped (DeepSeek lane unless noted):
   them, and no larger benchmark has been run on the IQ2 lane. IQ2_XXS trunk experts carry a relative
   Frobenius error of 0.35-0.36 against the original weights.
 - Flash-Next IQR-V4: KL divergence 0.0224 and 94.9% top-1 agreement against bf16, from its model card.
+- For reference, Unsloth's published results for DeepSeek-V4.1-Flash-1017 (their mixed UD quants, which keep some
+  sensitive layers at higher precision; not this container, whose routed experts are all IQ2_XXS): UD-IQ2_XXS averages
+  86.6 over six benchmarks (AIME25, HMMT Feb26, GPQA-D, MMLU-Pro, IFEval, LiveCodeBench v6) against 87.7 for
+  UD-Q8_K_XL, about 98.8% retained; KL divergence 0.203 / 0.142 and top-1 agreement 90.5% / 91.2% (wiki / long-context
+  sets). Source: https://unsloth.ai/docs/models/deepseek-v4.1-flash
 
 ## Build
 
