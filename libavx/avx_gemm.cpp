@@ -32,7 +32,11 @@
 #include "avx_gemm.h"
 #include "avx_rows.h"
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cstdlib>
 #include <vector>
 
 using namespace avx;
@@ -1253,6 +1257,16 @@ AVX_KERNEL(embed_lookup)   { return embed_impl<false>(a); }
  * to sixteen dwords whose odd lanes shift down a nibble, and vpermps looks the codes up. Every
  * other form, and every level below, takes the element loop. The row's pages are libref's either
  * way: the core reads them ahead (core/runtime/rowprefetch.cpp). */
+/* embed_lookup_planes' page requests ahead of its gather (see there): from this many rows. */
+constexpr int64_t kWillneedRows = 1024;
+static bool willneed_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_ENGRAM_WILLNEED");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
 static int embed_planes_impl(const RadArgs* a) {
     if (a->n_t < 5 || !rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 2) ||
         !rad_arg_in(a, 4))
@@ -1300,6 +1314,31 @@ static int embed_planes_impl(const RadArgs* a) {
     const int ep_team = 1;
 #endif
     const bool par_decode = M >= 192 && M * E >= 30720 && ep_team > 1;
+    /* A prefill-sized gather from a table on the disk tier (DeepSeek-V4.1's Engram rows, 103 GiB
+     * mapped from the container): nearly every row is a page the cache does not hold, and the
+     * loop below faults them in one at a time a thread, a queue depth of the team's size. Ask
+     * for every page first (MADV_WILLNEED queues the reads and returns), so the drive works at
+     * depth and the loop's faults find the pages arriving. The same bytes are read; only when.
+     * RADIANCE_ENGRAM_WILLNEED=0 skips it. */
+    if (M >= kWillneedRows && willneed_on()) {
+        const long pg = ::sysconf(_SC_PAGESIZE) > 0 ? ::sysconf(_SC_PAGESIZE) : 4096;
+        const int64_t scb = std::max<int64_t>(1, rad_dtype_bits(sc->dtype) / 8);
+        const int64_t sc_span = ss > 0 ? ((E / G - 1) * ss + 1) * scb : scb;
+        auto ask = [pg](const void* p, int64_t n) {
+            const uintptr_t a = (uintptr_t)p & ~(uintptr_t)(pg - 1);
+            const uintptr_t e = ((uintptr_t)p + (uintptr_t)n + (uintptr_t)pg - 1) & ~(uintptr_t)(pg - 1);
+            (void)::madvise((void*)a, e - a, MADV_WILLNEED);
+        };
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) num_threads(ep_team)
+#endif
+        for (int64_t m = 0; m < M; ++m) {
+            const int64_t id = ldi(tok, offlin(tok, m)) - voff;
+            if (id < 0 || id >= V) continue;
+            ask((const uint8_t*)cd->data + id * rb, rb);
+            ask(byte_at(sc->data, sc->dtype, rowoff(sc, id, E / G)), sc_span);
+        }
+    }
 #if AVX_LEVEL >= 1
     const int64_t sb_bytes = ss > 0
         ? ((E / G - 1) * ss + 1) * std::max<int64_t>(1, rad_dtype_bits(sc->dtype) / 8)

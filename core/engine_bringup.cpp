@@ -37,6 +37,7 @@
 #include "text/tokenizer.h"
 
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -49,6 +50,8 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -1826,7 +1829,18 @@ void Engine::probe_arena_levels() {
     while (lo < rows_min) lo <<= 1;
     lo = std::max<int64_t>(lo, 256);
     std::vector<int64_t> want;
-    for (int64_t R = lo; R < cfg_.max_tok; R *= 4) want.push_back(R);
+    /* RADIANCE_ARENA_LEVEL_MAX=N: no level above N rows. A step above every level runs at the
+     * full plan, where the prefill stager's ring is not lent and the stager arms (its smallest
+     * pass is one past the top level); so N = 256 stages every prefill step above the decode
+     * level, at the cost of lending nothing to such steps. Unset: levels up to the chunk. */
+    int64_t level_max = INT64_MAX;
+    if (const char* e = std::getenv("RADIANCE_ARENA_LEVEL_MAX"); e && *e) {
+        char* end = nullptr;
+        const long long v = std::strtoll(e, &end, 10);
+        if (end && *end == '\0' && v > 0) level_max = v;
+        else RAD_WARN("RADIANCE_ARENA_LEVEL_MAX='%s' is not a positive row count; ignored", e);
+    }
+    for (int64_t R = lo; R < cfg_.max_tok && R <= level_max; R *= 4) want.push_back(R);
     arena_span_rows_ = 0;
     const int64_t span_rows = cfg_.prefill_span > 1 ? prefill_shared_tok(cfg_) : 0;
     if (span_rows >= lo && span_rows < cfg_.max_tok &&
@@ -2424,6 +2438,12 @@ int Engine::plan() {
         }
         in.container = file_ != nullptr;
         in.host_backend = device_is_host();
+        /* The mover relays a file-tier read through the weight's own relayout hook
+         * (weight_relayout_planes), so a weight whose kernel stores something other than its
+         * planes -- GGUF-block experts packed into llama.cpp's blocks -- may live on the file tier
+         * too. Per weight it still needs a kernel with a relayout and whole planes
+         * (weight_file_relaid); without --weights-disk-tier nothing is placed there either way. */
+        in.file_relayout = file_ != nullptr;
         Planner planner(in);
         s = planner.plan(&r->plan);
         if (cfg_.debug_placement || s < 0)
@@ -4120,6 +4140,8 @@ int Engine::load_weights() {
         /* The heat engine, bound to the same plan. On a static plan (all_vram, --deterministic) it
          * returns RAD_OK with `enabled() == false`. */
         RAD_TRY(r->heat.init(r->plan, HeatParams{}));
+        if (const char* e = std::getenv("RADIANCE_ROUTE_TIERS"); e && *e && *e != '0' && r->heat.enabled())
+            r->heat.set_route_tally((int32_t)r->program.meta.n_layers);
 
         /* Every destination must lie inside the weights pool. A copy past its end targets memory
          * the process does not own, which on this driver does not fault: the copy never completes
@@ -4186,7 +4208,25 @@ int Engine::load_weights() {
             w.site        = r->plan.weight[i].site;
             w.slab_slot   = r->plan.weight[i].slab_slot;
             w.file_offset = e ? file_->plane(*e, w.sel[0]).offset : 0;
+            for (int k = 0; k < w.n_sel; ++k)
+                w.file_plane_offset[k] = e ? file_->plane(*e, w.sel[k]).offset : 0;
             const bool direct = weight_file_direct(w, cfg_.tp);
+            /* A file-tier weight the mover relays on every read (weight_file_relaid): it reads
+             * each selected plane from file_plane_offset[k] as weight_plane_bytes(w, k) dense
+             * bytes, so the container's planes must be exactly that, or the relayout would read
+             * a neighbour's bytes as this weight's. */
+            const bool relaid = !direct && e && w.tier == Tier::SSD &&
+                                weight_file_relaid(r->program, w, cfg_.tp);
+            if (relaid)
+                for (int k = 0; k < w.n_sel; ++k)
+                    if ((int64_t)file_->plane(*e, w.sel[k]).bytes != weight_plane_bytes(w, k)) {
+                        RAD_ERR("rank %d: '%s' was placed on the file tier to be relaid on every "
+                                "read, and its container plane %d has %llu bytes where the "
+                                "relayout reads %lld", r->index, w.name.c_str(), w.sel[k],
+                                (unsigned long long)file_->plane(*e, w.sel[k]).bytes,
+                                (long long)weight_plane_bytes(w, k));
+                        return RAD_E_FORMAT;
+                    }
             if (se && (w.tier == Tier::Mapped || w.tier == Tier::SSD)) {
                 RAD_ERR("rank %d: '%s' comes from the weight sidecar %s (--weight-sidecar) and was "
                         "placed on the %s tier, which reads the container where it lies; a sidecar's "
@@ -4194,7 +4234,7 @@ int Engine::load_weights() {
                         tier_name(w.tier));
                 return RAD_E_STATE;
             }
-            if ((w.tier == Tier::Mapped || w.tier == Tier::SSD) && (!direct || !e)) {
+            if ((w.tier == Tier::Mapped || w.tier == Tier::SSD) && (!(direct || relaid) || !e)) {
                 RAD_ERR("rank %d: '%s' was placed on the %s tier, which reads the container where "
                         "it lies, and its stored form is not the container's (%s)", r->index,
                         w.name.c_str(), tier_name(w.tier),
@@ -4857,6 +4897,13 @@ int Engine::configure_kv() {
             shard_off[i] = slot;
             slot += ranks_[i]->kv.checkpoint_bytes();
         }
+        /* With the disk tier asked for, a slot is padded to whole 4 KiB pages with room for the
+         * disk slot's header in its tail, so it can be written and read with O_DIRECT in place
+         * (core/mem/kvdisk.h). The shards keep their offsets; the pad is under 0.01%. */
+        ck_payload_bytes_ = slot;
+        if (slot > 0 && !cfg_.prefix_cache_disk_dir.empty() && cfg_.prefix_cache_disk_gib > 0 &&
+            cfg_.prefix_cache_mib > 0)
+            slot = slot_pitch(slot);
         /* A slot holds linear state, a trunk's window (KVGroupPlan::win_snap), or both; a block
          * drafter's window rides beside a trunk's window where the engine snapshots it. */
         bool linear = false;
@@ -4972,6 +5019,12 @@ int Engine::configure_kv() {
             rad_dev_props(ranks_[0]->device, &tprops);
             tc.host_cap_bytes  = tprops.unified ? 0 : (cfg_.prefix_cache_mib << 20);
             tc.entry_bytes     = slot_bytes;
+            /* The disk tier writes and reads host slots in place with O_DIRECT: a slot is padded
+             * to whole 4 KiB pages with the disk header in the pad (60,320 B -> 61,440 B here,
+             * 1.9% more host memory for the same --prefix-cache-mib). TierExec copies at the
+             * arena's pitch, so the pad is never touched by a transfer. */
+            if (!cfg_.prefix_cache_disk_dir.empty() && cfg_.prefix_cache_disk_gib > 0)
+                tc.entry_bytes = slot_pitch(slot_bytes);
             tc.ckpt_bytes      = ck_slot_bytes;
             tc.ckpt_slots      = ck_store_.capacity();
             tc.block_tokens    = ranks_[0]->prefix.block_size();
@@ -5069,6 +5122,9 @@ int Engine::configure_kv() {
             ranks_[0]->prefix.set_tiers(&T);
             /* Logged whether the tiers are on or off. */
             RAD_INFO("%s", T.report().c_str());
+            /* The durable disk tier under the host tier, rehydrated from its journal. A tier that
+             * cannot open is logged and left off; the engine serves without it. */
+            RAD_TRY(open_disk_tier());
         }
     }
 
@@ -5449,6 +5505,35 @@ int Engine::start() {
                                     return ((Ctx*)ud)->route_counts_device(layer, n);
                                 },
                                 &r->ctx));
+        /* Predicted next-layer prefetch (RADIANCE_FILE_PREFETCH, off by default; stager.h). No
+         * architecture hands a router-ahead prediction yet, so the `router` predictor falls back
+         * to the experts the next layer routed last pass. */
+        if (r->fstager.enabled()) {
+            /* The `router` predictor's source, and the router-ahead hit-rate report under
+             * RADIANCE_FILE_TIMING: whatever the architecture reported (rad_route_ahead). */
+            r->fstager.set_prefetch(FilePrefetch::from_env(),
+                                    [](void* ud, int32_t layer, RouteAheadInfo* out) {
+                                        return ((Ctx*)ud)->route_ahead(layer, out);
+                                    },
+                                    &r->ctx);
+            if (const char* t = std::getenv("RADIANCE_FILE_TIMING"))
+                r->fstager.set_timing(std::atoi(t), r->index);
+            if (const char* t = std::getenv("RADIANCE_FILE_TAPE")) r->fstager.set_tape(std::atoi(t) != 0);
+            const FilePrefetch& pf = r->fstager.prefetch();
+            if (pf.stage_pool && r->index == 0)
+                RAD_INFO("file stager: pool staging on (stage margin %d, gate %d%%): a counted "
+                         "layer's predicted pooled experts of the next layer are copied into the "
+                         "other file buffer once its expert ops are issued, no VRAM beyond it",
+                         pf.stage_margin, pf.min_hit);
+            if (pf.on && r->index == 0)
+                RAD_INFO("file stager: predicted next-layer prefetch on (predictor %s, margin %d): "
+                         "a counted layer's predicted file-tier experts of the next layer are read "
+                         "once its expert ops are issued",
+                         pf.predictor == FilePrefetch::Same ? "same"
+                             : pf.predictor == FilePrefetch::Recent ? "recent"
+                                                                    : "router (falls back to recent)",
+                         pf.margin);
+        }
         if (r->fstager.enabled() && r->index == 0)
             RAD_INFO("file stager: it covers %zu routed layers (a pool-cached unit of one may "
                      "be read from the container); each pass reads a layer's (up to %s) into one "
@@ -5511,6 +5596,15 @@ int Engine::start() {
             uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
             const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
             if (n > 0) r->ctx.xp_open(lo, hi, st, n);
+        }
+    /* The CPU tail (core/runtime/cputail.h): off unless RADIANCE_CPU_TAIL=1. */
+    if (const char* ct = std::getenv("RADIANCE_CPU_TAIL"); ct && std::atoi(ct) > 0)
+        for (auto& r : ranks_) {
+            RAD_TRY(rad_dev_set(r->device));
+            uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
+            const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
+            if (n > 0) r->ctx.ct_open(lo, hi, n);
+            if (n > 0) r->ctx.ct8_open(lo, hi, n);
         }
     (void)rad_dev_set(ranks_[0]->device);
 
@@ -5949,6 +6043,287 @@ int Engine::build_vocab_view() {
     }
     RAD_INFO("gbnf: vocabulary index built in %.0f ms, %s", gi.build_ms,
              humanb((int64_t)gi.bytes).c_str());
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ the durable disk tier */
+/* What a file is, for the fingerprint: its path, size and modification time. The container's
+ * 65 GB body is not hashed; a rebuilt container under the same name changes its size or mtime. */
+static std::string file_identity(const std::string& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return path + ":missing";
+    return fmt("%s:%lld:%lld.%09ld", path.c_str(), (long long)st.st_size, (long long)st.st_mtim.tv_sec,
+               (long)st.st_mtim.tv_nsec);
+}
+
+/* The executable and every shared object it mapped from its own install prefix (the kernel
+ * libraries and the architecture plugin): a rebuild of any of them may round differently, so it
+ * starts the tier cold. Conservative on purpose (design risk 1). */
+static std::string build_identity() {
+    char buf[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n <= 0) return "unknown";
+    buf[n] = 0;
+    const std::string exe = buf;
+    std::string prefix = exe;
+    for (int up = 0; up < 2; ++up) {
+        const size_t sl = prefix.find_last_of('/');
+        if (sl == std::string::npos || sl == 0) break;
+        prefix.resize(sl);
+    }
+    std::set<std::string> libs;
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        const size_t at = line.find('/');
+        if (at == std::string::npos) continue;
+        const std::string path = line.substr(at);
+        if (path.compare(0, prefix.size() + 1, prefix + "/") == 0 && path != exe &&
+            path.find(".so") != std::string::npos)
+            libs.insert(path);
+    }
+    std::string out = file_identity(exe);
+    for (const std::string& l : libs) out += ";" + file_identity(l);
+    return out;
+}
+
+int Engine::open_disk_tier() {
+    const bool asked = !cfg_.prefix_cache_disk_dir.empty() || cfg_.prefix_cache_disk_gib > 0;
+    if (!asked) return RAD_OK;
+    auto off = [&](const std::string& why) {
+        RAD_WARN("kv disk tier: off -- %s", why.c_str());
+        disk_.reset();
+        return RAD_OK;
+    };
+    if (cfg_.prefix_cache_disk_dir.empty() || cfg_.prefix_cache_disk_gib <= 0)
+        return off("it needs both --prefix-cache-disk-dir and --prefix-cache-disk-gib");
+    Rank& lead = *ranks_[0];
+    PrefixCache& pc = lead.prefix;
+    IdleTiers& T = lead.tiers;
+    if (!pc.enabled()) return off("the prefix cache is off");
+    if (!pc.demotable())
+        return off("a cached KV group streams (--kv-resident); the streaming-aware disk path "
+                   "(design Phase S) is not built, so the tier stays off");
+    if (!T.host_on() || !pump_ || !lead.tierx.enabled())
+        return off("the host tier is off (--prefix-cache-mib): it stages every disk read and write");
+    if (pc.block_size() > kKJTokens)
+        return off(fmt("a cache entry is %lld tokens; the journal records at most %d",
+                       (long long)pc.block_size(), kKJTokens));
+    /* A runtime LoRA adapter enters the prefix key as its load uid (media_keys), a counter this
+     * process starts at 1: after a restart the same uid can name another adapter, and its KV would
+     * be served for it. The tier stays off rather than key on something that does not survive. */
+    if (cfg_.lora.enabled())
+        return off("runtime LoRA is on: the prefix key names an adapter by its per-process load uid, "
+                   "so a restarted engine could serve one adapter's KV for another");
+
+    /* ---- coverage: every KV group a restore needs is carried by the two byte images the disk
+     * holds, or the tier refuses (design 2.3 port note). An entry slot is the host tier's image of
+     * entry_groups(); a snapshot slot is the store's image (KVManager::checkpoint_copy: the linear
+     * and conv state, then each window group with win_snap). A RAM-tier hit restores exactly
+     * these, so a disk hit restores what a RAM hit restores, no less. ---- */
+    bool needs_snap = false;
+    std::string carried;
+    {
+        const std::vector<int32_t>& eg = pc.entry_groups();
+        for (const KVGroupPlan& p : lead.kv.plans()) {
+            if (p.index <= 0) continue;   /* handle 0 is the null group */
+            const bool in_entry = std::find(eg.begin(), eg.end(), p.index) != eg.end();
+            const char* how = nullptr;
+            if (p.paged() && p.kind != RAD_KV_WINDOW) {
+                if (!in_entry)
+                    return off(fmt("KV group '%s' is paged but not in a prefix-cache entry; a disk "
+                                   "restore would lack it", p.name.c_str()));
+                how = "entry";
+            } else if (p.stateful()) {
+                needs_snap = true;
+                how = "snapshot";
+            } else if (p.kind == RAD_KV_WINDOW) {
+                if (p.win_snap) { needs_snap = true; how = "snapshot (window)"; }
+                else if (p.drafter) how = "not stored: the drafter's window is refilled after a hit, as on a RAM hit";
+                else how = "not stored: a runtime-window sequence is excluded from prefix reuse";
+            } else {
+                continue;
+            }
+            carried += fmt("%s%s=%s", carried.empty() ? "" : ", ", p.name.c_str(), how);
+        }
+    }
+
+    std::vector<const KVManager*> rank_kv;
+    for (auto& r : ranks_) rank_kv.push_back(&r->kv);
+    TierExec::SlotLayout L;
+    RAD_TRY(TierExec::slot_layout(rank_kv, pc.entry_groups(), &L));
+    const int64_t entry_payload = L.slot_bytes, entry_pitch = T.entry_bytes();
+    if (entry_pitch < entry_payload + kSlotHeaderBytes || entry_pitch % 4096 != 0)
+        return off("the host tier's slots are not padded for the disk");
+    const int64_t ck_pitch = ck_store_.enabled() ? ck_store_.slot_bytes() : 0;
+    const bool ck_on = ck_pitch > 0 && ck_payload_bytes_ > 0 && ck_pitch % 4096 == 0 &&
+                       ck_pitch >= ck_payload_bytes_ + kSlotHeaderBytes;
+    /* A hit on this model resumes only at a snapshot (PrefixCache: a linear or window section).
+     * Blocks on disk without their snapshots could never be used, so the tier refuses instead of
+     * writing them. */
+    if (needs_snap && !ck_on)
+        return off("this model's hits resume at a linear-state/window snapshot, and the snapshot "
+                   "store is off or not padded for the disk (--checkpoint-slots)");
+
+    /* ---- what must match for a stored block or snapshot to be served (design §2.5) ---- */
+    TierFingerprint fp;
+    fp.add("radiance", RAD_VERSION);
+    {
+        std::string libs;
+        for (const PluginId& p : plugins_.kernels)
+            libs += (libs.empty() ? "" : ",") + p.name + (p.version.empty() ? "" : "@" + p.version);
+        fp.add("kernels", libs);
+        fp.add("arch_plugin", plugins_.arch_plugin + "@" + plugins_.arch_version + "/" +
+                                  plugins_.arch_id + "/" + plugins_.arch_quant);
+    }
+    fp.add("build", build_identity());
+    fp.add("container", file_identity(cfg_.model));
+    fp.add("model", fmt("%s/%s/%s/layers=%lld", meta_.name ? meta_.name : "", meta_.arch_id ? meta_.arch_id : "",
+                        meta_.quant ? meta_.quant : "", (long long)meta_.n_layers));
+    fp.add("kv_cache_dtype", cfg_.kv_cache_dtype);
+    fp.add("tp", fmt("%d wire=%s", cfg_.tp, cfg_.tp_wire_exact ? "exact" : "wht6"));
+    fp.add("rope_scaling", cfg_.rope_scaling);
+    fp.add("rope", rope_identity(meta_kv_k_, meta_kv_v_));
+    fp.add("cvec_salt", fmt("%llu", (unsigned long long)cvec_salt_));
+    {
+        std::string g;
+        for (size_t k = 0; k < pc.entry_groups().size(); ++k) {
+            const int32_t gi = pc.entry_groups()[k];
+            for (size_t r = 0; r < ranks_.size(); ++r) {
+                const KVGroupPlan* p = ranks_[r]->kv.plan(gi);
+                if (p) g += fmt("%s%s:r%zu:%lld", g.empty() ? "" : ",", p->name.c_str(), r,
+                                (long long)p->bytes_per_block);
+            }
+        }
+        fp.add("entry", fmt("block=%lld payload=%lld rep=%lld groups=%s", (long long)pc.block_size(),
+                            (long long)entry_payload, (long long)L.rep_bytes, g.c_str()));
+        std::string own;
+        for (size_t r = 0; r < L.own_off.size(); ++r)
+            own += fmt("%s%lld+%lld", r ? "," : "", (long long)L.own_off[r],
+                       (long long)(r < L.own_bytes.size() ? L.own_bytes[r] : 0));
+        fp.add("entry_shards", own);
+    }
+    {
+        std::string ck;
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            ck += fmt("%sr%zu=%lld", r ? "," : "", r, (long long)ranks_[r]->kv.checkpoint_bytes());
+            for (const KVGroupPlan& p : ranks_[r]->kv.plans())
+                if (p.stateful() || p.win_snap)
+                    ck += fmt(":%s/%d/%lld/%lld/%lld", p.name.c_str(), p.kind, (long long)p.n_layers,
+                              (long long)p.bytes_per_state, (long long)p.window_blocks);
+        }
+        fp.add("snapshot", fmt("payload=%lld interval=%lld window=%d %s", (long long)ck_payload_bytes_,
+                               (long long)pc.checkpoint_interval(),
+                               lead.kv.has_window_snapshot() ? 1 : 0, ck.c_str()));
+    }
+
+    /* ---- sizes ---- */
+    const int64_t total = cfg_.prefix_cache_disk_gib << 30;
+    int64_t ck_bytes = !ck_on ? 0
+                     : cfg_.prefix_cache_disk_ckpt_gib >= 0 ? (cfg_.prefix_cache_disk_ckpt_gib << 30)
+                                                            : total * 35 / 100;
+    ck_bytes = std::min(ck_bytes, total);
+    DiskTier::Config c;
+    const std::string name = !cfg_.served_model_name.empty() ? cfg_.served_model_name
+                           : (meta_.name && meta_.name[0] ? std::string(meta_.name) : std::string("model"));
+    c.dir = cfg_.prefix_cache_disk_dir + "/" + name;
+    c.fp = fp;
+    c.block_payload = entry_payload;
+    c.block_pitch = entry_pitch;
+    c.ckpt_payload = ck_on ? ck_payload_bytes_ : 0;
+    c.ckpt_pitch = ck_on ? ck_pitch : 0;
+    c.ckpt_slots = ck_on ? ck_bytes / ck_pitch : 0;
+    c.block_slots = (total - c.ckpt_slots * std::max<int64_t>(ck_pitch, 0)) / entry_pitch;
+    c.block_tokens = (int)pc.block_size();
+    c.ttl_s = cfg_.prefix_cache_disk_ttl;
+    c.keep_free_bytes = cfg_.prefix_cache_disk_keep_free_gib << 30;
+    if (c.block_slots <= 0) return off("--prefix-cache-disk-gib leaves no room for blocks");
+    if (needs_snap && c.ckpt_slots <= 0)
+        return off("this model's hits resume at a snapshot and --prefix-cache-disk-ckpt-gib leaves "
+                   "no room for one");
+    auto d = std::make_unique<DiskTier>();
+    if (d->open(c) != RAD_OK) return off(d->report());
+    disk_ = std::move(d);
+    RAD_INFO("%s", disk_->report().c_str());
+    RAD_INFO("kv disk tier: carries %s", carried.c_str());
+
+    /* ---- rehydrate: the journal's entries become off-device Disk records, its snapshots detached
+     * ones; lookups stop at them until a fetch brings them back (Engine::disk_fetch). ---- */
+    const uint64_t t0 = rad_mono_ns();
+    const uint64_t mono = rad_mono_ns(), wall = wall_ns_now();
+    auto to_mono = [&](uint64_t w) -> uint64_t {
+        if (w == 0 || w > wall) return mono;
+        const uint64_t age = wall - w;
+        return age < mono ? mono - age : 1;
+    };
+    int64_t nb = 0, nc = 0;
+    const auto& bb = disk_->boot_blocks();
+    for (const DiskTier::BlockRec& b : bb) {
+        if (b.n_tok != pc.block_size()) continue;
+        const BlockHash k{ b.key.hi, b.key.lo }, p{ b.parent.hi, b.parent.lo };
+        const uint64_t used = to_mono(b.wall_ns);
+        pc.adopt_disk_entry(k, p, b.tokens, b.n_tok, used);
+        T.adopt_disk(k, p, b.depth, used, b.tokens, b.n_tok);
+        ++nb;
+    }
+    for (const DiskTier::CkptRec& ck : disk_->boot_ckpts()) {
+        pc.adopt_disk_ckpt(BlockHash{ ck.key.hi, ck.key.lo }, ck.pos, to_mono(ck.wall_ns));
+        ++nc;
+    }
+    pc.adopt_disk_done();
+    /* The session view: one row per chain leaf (an entry no other entry names as parent), walked
+     * back to its root; at most 4096 rows, the most recently used first. */
+    int64_t rows = 0;
+    {
+        std::unordered_map<BlockHash, size_t, BlockHashHash> at;
+        std::unordered_set<BlockHash, BlockHashHash> parents;
+        at.reserve(bb.size());
+        for (size_t i = 0; i < bb.size(); ++i) {
+            at.emplace(BlockHash{ bb[i].key.hi, bb[i].key.lo }, i);
+            if (bb[i].parent.valid()) parents.insert(BlockHash{ bb[i].parent.hi, bb[i].parent.lo });
+        }
+        std::vector<size_t> leaves;
+        for (size_t i = 0; i < bb.size(); ++i)
+            if (!parents.count(BlockHash{ bb[i].key.hi, bb[i].key.lo })) leaves.push_back(i);
+        std::sort(leaves.begin(), leaves.end(),
+                  [&](size_t a, size_t b) { return bb[a].wall_ns > bb[b].wall_ns; });
+        if (leaves.size() > 4096) leaves.resize(4096);
+        std::vector<BlockHash> chain;
+        for (size_t li : leaves) {
+            chain.clear();
+            size_t cur = li;
+            bool whole = false;
+            for (size_t guard = 0; guard <= bb.size(); ++guard) {
+                chain.push_back(BlockHash{ bb[cur].key.hi, bb[cur].key.lo });
+                if (!bb[cur].parent.valid()) { whole = bb[cur].depth == 0; break; }
+                auto pi = at.find(BlockHash{ bb[cur].parent.hi, bb[cur].parent.lo });
+                if (pi == at.end()) break;
+                cur = pi->second;
+            }
+            if (!whole) continue;
+            std::reverse(chain.begin(), chain.end());
+            T.note_session((1ull << 62) | (uint64_t)++rows, chain,
+                           (int64_t)chain.size() * pc.block_size(), to_mono(bb[li].wall_ns));
+        }
+    }
+    disk_->release_boot();
+    T.set_disk(disk_.get());
+    pc.set_disk(disk_.get());
+    pump_->ck_ev.assign(ranks_.size(), nullptr);
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        RAD_TRY(rad_dev_set(ranks_[i]->device));
+        if (rad_event_create(&pump_->ck_ev[i]) != RAD_OK) {
+            RAD_TRY(rad_dev_set(ranks_[0]->device));
+            T.set_disk(nullptr);
+            pc.set_disk(nullptr);
+            return off("no event for the snapshot writes");
+        }
+    }
+    RAD_TRY(rad_dev_set(ranks_[0]->device));
+    RAD_INFO("kv disk tier: recovered %lld entries (%lld tokens of context), %lld snapshots and %lld "
+             "session rows in %.2f s; they restore from disk on their next hit",
+             (long long)nb, (long long)(nb * pc.block_size()), (long long)nc, (long long)rows,
+             (double)(rad_mono_ns() - t0) * 1e-9);
     return RAD_OK;
 }
 

@@ -65,6 +65,7 @@ struct TierPump;
 struct TierJob;
 struct StepSlot;
 class ExpertStats;   /* place/xstats.h */
+class DiskTier;      /* mem/kvdisk.h */
 class XsTally;
 class ExpertMemoryOps;
 
@@ -725,6 +726,35 @@ private:
     void step_state_fini();
     StepSlot*            slots_host_ = nullptr;
 
+    /* --draft-confidence (engine_draft.cpp conf_init; sched/draft_conf.h). The plugin keeps the
+     * drafter head's pre-norm rows in a persistent `dspark_head_x` [rows, dim] bf16 buffer; after
+     * the query pass rank 0's are copied to `conf_x_host_`, and each draft's logit is
+     * w_h . x[row] + cm[predecessor] on the host (the file's two halves). */
+    int      conf_init();
+    /* RADIANCE_DSPARK_KEEP=N + RADIANCE_DSPARK_RANK=FILE (engine_draft.cpp): the drafter's routers select
+     * only each stage's N most routed experts (FILE ranks them, Basalt's .prof format), by setting the
+     * other experts' selection correction to -1e30 on every rank after load. Selection only: the
+     * mixture weights still come from the uncorrected scores of the experts chosen. The unchosen
+     * experts are never read, so heat demotes them off the card. Proposals only; the trunk verifies. */
+    int      draft_keep_init();
+    /* Draft j's logit for block row i (the drafting sequence's slot S), into z; returns how many. */
+    int      conf_logits(int i, const StepSlot& S, int steps, float* z) const;
+    /* Recorded behind the query pass's head-row and slot copies: the late-bound step issued ahead
+     * (issue_ahead) waits on it, chooses each window from the logits, then issues. */
+    RadEvent conf_ev_ = nullptr;
+    bool     conf_ev_armed_ = false;
+    /* Late-bound windows price a step by its DEVICE time: conf_t0_ is recorded just before an
+     * ahead-issued trunk step, and the span to that step's conf_ev_ (trunk + drafter) feeds the
+     * window's cost table by the step's verify rows (Scheduler::conf_device_time). Host wall time
+     * attributes the overlap to the wrong row counts. */
+    RadEvent conf_t0_ = nullptr;
+    bool     conf_t0_armed_ = false;
+    rad_buf  conf_buf_ = 0;
+    int64_t  conf_rows_ = 0, conf_dim_ = 0;
+    int      conf_block_ = 0;
+    uint16_t* conf_x_host_ = nullptr;                  /* pinned [conf_rows_, conf_dim_] bf16 */
+    std::vector<float> conf_wh_, conf_cm_;
+
     /* --draft-coupling (engine_draft.cpp). The head declares `mtp_couple_draws` and
      * `mtp_couple_state`; the engine stages one draw per drafting row before the serial passes and
      * reads the states back once, then binds each to the verify row it will be coupled at. */
@@ -912,6 +942,17 @@ private:
     /* Issue and land every waiting host copy now. Called under the scheduler's lock by an
      * eviction that would otherwise erase what the copies cover. True when any landed. */
     bool flush_copies();
+    /* ---- the durable disk tier (core/mem/kvdisk.h, --prefix-cache-disk-dir) ----
+     * Opened after the host tiers at bringup, rehydrating the prefix cache from the journal;
+     * disk_tick (from tier_tick) feeds snapshot writes and reports writes, evictions and fetches;
+     * disk_fetch (from the restore path, under the scheduler's lock) hands a request's disk-held
+     * chain to the reader pool and makes the admission wait (RestoreResult::Declined). */
+    std::unique_ptr<DiskTier> disk_;
+    int64_t ck_payload_bytes_ = 0;    /* one snapshot's bytes, all ranks, before the slot's pad */
+    int  open_disk_tier();
+    void disk_tick();
+    bool disk_fetch(const Request& req);
+    bool disk_fetch_pending() const;
     /* The KV loan: what the cache is not using, lent to every rank's expert slab at addresses the
      * cache already owns (KVManager, the loan block). Lives here, not in the scheduler, because
      * rank 0's cache sets the amount while every rank's mover fills or empties slots, and a mover
@@ -935,6 +976,12 @@ private:
     int64_t  arena_floor_ = 0;
     int64_t  arena_last_ = 0;
     uint64_t arena_floor_ns_ = 0;
+    /* RADIANCE_ARENA_QUIET=1 (arena_tick): the floor falls at once, not after the hold, when the
+     * last step was decode only and no prefill is pending, so a prompt's decode gets the lent slots
+     * back right after its prefill. RADIANCE_ARENA_HOLD_MS: the hold (default 2000). */
+    bool     arena_decode_only_ = false;
+    int      arena_quiet_ = -1;          /* -1: not read yet */
+    uint64_t arena_hold_ns_ = 2000000000ull;
     /* VRAM the budget reserves for allocations after start(), on top of --gpu-headroom-mib: the
      * step batch's staging (allocated by serve()) and what is built on first use, if ever (the KV
      * tiers' copy staging, the second compute lane's queue). Bring-up's final VRAM reading is
