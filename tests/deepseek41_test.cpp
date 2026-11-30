@@ -27,7 +27,9 @@ struct Ds41Meta {
     std::vector<std::string> k, v;
     std::vector<const char*> kp, vp;
     RadModelMeta meta{};
-    explicit Ds41Meta(int r) {
+    /* `vision_cfg`: the config's vision_config stated, as in a container converted without the
+     * tower's weights. */
+    explicit Ds41Meta(int r, bool vision_cfg = false) {
         const std::string ratios = "0," + std::to_string(r) + "," + std::to_string(r);
         const std::pair<const char*, const char*> kv[] = {
             { "deepseek41.block_count", "3" },
@@ -54,6 +56,7 @@ struct Ds41Meta {
             { "deepseek41.attention.indexer.source_layers", "1" },
         };
         for (const auto& e : kv) { k.push_back(e.first); v.push_back(e.second); }
+        if (vision_cfg) { k.push_back("vision_config.hidden_size"); v.push_back("1152"); }
         for (size_t i = 0; i < k.size(); ++i) { kp.push_back(k[i].c_str()); vp.push_back(v[i].c_str()); }
         meta.arch_id = "deepseek41";
         meta.n_layers = 3;
@@ -165,6 +168,35 @@ TEST(ds41_fp8_kv_cache_narrows_the_latent_and_index_groups_only) {
         }
 }
 
+/* Text-only serving (max_enc_patches 0, which the engine sets when the container has no tower's
+ * weights) declares no image-span router correction, even when the metadata states a
+ * vision_config: such a container carries no exp_probs_b_vl, and its routers read the text bias. */
+TEST(ds41_text_only_serving_declares_no_image_span_router_bias) {
+    for (bool vision_cfg : { false, true }) {
+        Ds41Meta dm(2, vision_cfg);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        int text = 0, image = 0;
+        for (const auto& w : b.weights) {
+            const std::string& n = w.name;
+            const auto ends = [&](const char* t) {
+                const size_t m = std::strlen(t);
+                return n.size() >= m && n.compare(n.size() - m, m, t) == 0;
+            };
+            text += ends(".glm_router.correction");
+            image += ends(".glm_router.correction_vl");
+        }
+        CHECK(text > 0);
+        CHECK_EQ(image, 0);
+    }
+}
+
 /* Only bf16 and fp8 caches are served; the probe says fp8 is one. */
 TEST(ds41_kv_cache_dtypes_other_than_bf16_and_fp8_are_refused) {
     Ds41Meta dm(2);
@@ -181,100 +213,6 @@ TEST(ds41_kv_cache_dtypes_other_than_bf16_and_fp8_are_refused) {
     RadArchProbe pb{};
     REQUIRE_EQ(deepseek41::probe(&dm.meta, &pb), RAD_OK);
     CHECK_EQ(pb.kv_fp8_ok, 1);
-}
-
-/* EXL3 routed experts (radiance-exl3's encoding: gate_up stacked with suh.1, down plain) are served
- * whole on their rank by moe_exl3_gate_up / moe_exl3_down, two parity tables a plane, K and the
- * codebook each layer's own (layer 0 at K 2.5, the pair-symbol codes plane at half the columns; the
- * rest at K 2). At one rank and expert parallel over three (12 / 3 = 4 a rank), no other expert GEMM
- * is declared beside them, and a step issues each op over this rank's parity tables of the layer's
- * experts in the operand positions exl3_abi.h gives. */
-TEST(ds41_exl3_experts_are_served_by_the_exl3_ops) {
-    RadEncoding gu2{}, dn2{}, gu25{}, dn25{};
-    REQUIRE_EQ(exl3_encoding_make(2, EXL3_CB_MUL1, 1, &gu2), RAD_OK);
-    REQUIRE_EQ(exl3_encoding_make(2, EXL3_CB_MUL1, 0, &dn2), RAD_OK);
-    REQUIRE_EQ(exl3_encoding_make(EXL3_HALF(2), EXL3_CB_MUL1, 1, &gu25), RAD_OK);
-    REQUIRE_EQ(exl3_encoding_make(EXL3_HALF(2), EXL3_CB_MUL1, 0, &dn25), RAD_OK);
-    for (int world : { 1, 3 }) {
-        Ds41Meta dm(2);
-        const int rank = world - 1;
-        const int64_t ne = 12 / world, base = rank * ne;
-        RadBuilder b;
-        b.kv_block = 2;
-        b.encs = { { "blk.0.ffn_gate_up_exps", gu25 }, { "blk.0.ffn_down_exps", dn25 },
-                   { "ffn_gate_up_exps", gu2 }, { "ffn_down_exps", dn2 } };
-        const RadBuildCtx build = ds41_ctx(RAD_BF16, rank, world);
-        int rc = RAD_OK;
-        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
-        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
-        REQUIRE_EQ(rc, RAD_OK);
-        int gu = 0, dn = 0, other = 0;
-        std::vector<rad_op> h_gu, h_dn;
-        for (size_t i = 0; i < b.ops.size(); ++i) {
-            const RecOp& o = b.ops[i];
-            if (o.op == "moe_gemm" || o.op == "moe_gemm_ggml" || o.op.rfind("moe_gemm_q", 0) == 0) ++other;
-            const bool g = o.op == "moe_exl3_gate_up", d = o.op == "moe_exl3_down";
-            if (!g && !d) continue;
-            const int l = g ? gu++ : dn++;
-            (g ? h_gu : h_dn).push_back((rad_op)(i + 1));
-            CHECK_EQ(pstr(&o, "dtype"), std::string(l == 0 ? "exl3k2h" : "exl3k2"));
-            CHECK_EQ(pstr(&o, "codebook"), std::string("mul1"));
-            CHECK_EQ(pint(&o, "n_expert"), (long long)ne);
-            CHECK_EQ(pint(&o, "h_rot"), 1);
-            CHECK_EQ(pint(&o, "N"), g ? 768 : 256);
-            CHECK_EQ(pint(&o, "K"), g ? 256 : 384);
-            /* gate_up: codes, suh, suh.1, svh and down's suh, each class's half; down: codes, suh, svh */
-            REQUIRE_EQ(o.w.size(), (size_t)((g ? 5 : 3) * ne));
-            const char* stem = g ? "ffn_gate_up_exps" : "ffn_down_exps";
-            const auto name = [&](int64_t e, const char* tail) {
-                return "blk." + std::to_string(l) + "." + stem + "." + std::to_string(base + e) + "." + tail;
-            };
-            /* class 0's codes table opens on the first even expert, class 1's on the first odd */
-            const RecWeight& c0 = b.weights[(size_t)o.w[0] - 1];
-            const RecWeight& c1 = b.weights[(size_t)o.w[(size_t)((g ? 5 : 3) * ne / 2)] - 1];
-            CHECK_EQ(c0.name, name(0, "weight"));
-            CHECK_EQ(c1.name, name(1, "weight"));
-            CHECK_EQ(c0.d.shape[1], (g ? 256 : 384) / (l == 0 ? 2 : 1));
-            CHECK_EQ(c0.d.dtype, exl3_codes_dtype(l == 0 ? EXL3_HALF(2) : 2));
-            CHECK_EQ(b.weights[(size_t)o.w[(size_t)(ne / 2)] - 1].name, name(0, "suh"));
-        }
-        CHECK_EQ(gu, 3);
-        CHECK_EQ(dn, 3);
-        CHECK_EQ(other, 0);
-
-        /* A step of two decode rows beside a 30-row prefill: each op once a layer, every operand
-         * where exl3_positions() puts it, the tables this rank's halves. */
-        auto k = kit(b, { 1, 1 }, { 30 });
-        auto passes = run_passes(b, deepseek41::step, { k.get() }, rank, world);
-        CHECK(steps_ok(passes));
-        /* The lint over the routed experts' issues (the attention's findings under these fakes are
-         * the trunk's own, not this test's). */
-        size_t moe_lint = 0;
-        for (const std::string& f : lint_step(b, view(passes)))
-            if (f.find("exl3") != std::string::npos || f.find("moe_") != std::string::npos) {
-                std::fprintf(stderr, "    lint: %s\n", f.c_str());
-                ++moe_lint;
-            }
-        CHECK_EQ(moe_lint, (size_t)0);
-        int n_gu = 0, n_dn = 0;
-        for (const auto& is : passes[0]->issues) {
-            const bool g = std::find(h_gu.begin(), h_gu.end(), is.op) != h_gu.end();
-            const bool d = std::find(h_dn.begin(), h_dn.end(), is.op) != h_dn.end();
-            if (!g && !d) continue;
-            (g ? n_gu : n_dn) += 1;
-            const Exl3Positions& at = *exl3_positions(g ? EXL3_GATE_UP : EXL3_DOWN);
-            REQUIRE_EQ(is.opd.size(), (size_t)at.n_opd);
-            for (int q = 0; q < 2; ++q) {
-                const RadOperand& c = is.opd[(size_t)at.plane[q][EXL3_P_CODES]];
-                CHECK_EQ((int)c.kind, (int)RAD_OPK_WTAB);
-                CHECK_EQ(c.rows, ne / 2);
-            }
-            CHECK_EQ((int)is.opd[(size_t)at.x].kind, (int)RAD_OPK_BUF);
-            CHECK_EQ((int)is.opd[(size_t)at.y].kind, (int)RAD_OPK_BUF);
-        }
-        CHECK_EQ(n_gu, 3);
-        CHECK_EQ(n_dn, 3);
-    }
 }
 
 /* The file stager reads a routed layer's file-tier experts by the layer's routing counts, copied

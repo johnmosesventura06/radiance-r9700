@@ -613,6 +613,37 @@ TEST(bands_carry_the_derived_value_into_every_band) {
     CHECK(!b[1].dom[RAD_DOMAIN_DEVICE]);
 }
 
+/* A boundary from a plugin that wins no band must not cut the bands of the plugin that does. The
+ * cut would move the geometry every band above it resolves at, and that geometry is the tune
+ * key, so a loaded but unreachable plugin would invalidate tuned rows it cannot serve.
+ * radtest_extra's t_gemm_behind (M >= 4097) sits behind radtest_base's unconstrained t_gemm_any
+ * and can never win; its boundary at 4096 must not appear. */
+TEST(bands_ignore_a_plugin_that_wins_no_band) {
+    Registry r;
+    REQUIRE_EQ(r.load_dirs({ kernels_dir(), home() + "/testkernels/extra" },
+                           { "radtest_base", "radtest_extra" }), RAD_OK);
+    REQUIRE(r.plugin("radtest_extra") != nullptr);
+    Geometry base;
+    base.set_i("N", 4096);
+    base.set_i("K", 4096);
+    base.set_s("dtype", "bf16");
+
+    /* The unreachable row is loaded and loses where its own band would start. */
+    Geometry at_bound = base;
+    at_bound.set_i("M", 4096);
+    CHECK_EQ(picked(r.select("t_gemm", at_bound, RAD_DOMAIN_DEVICE)), "t_gemm_any");
+
+    std::vector<Band> b = r.build_bands("t_gemm", "M", 1, 8192, base);
+    REQUIRE_EQ(b.size(), (size_t)3);
+    CHECK_EQ(b[0].hi, 16);
+    CHECK_EQ(b[1].hi, 64);
+    CHECK_EQ(b[2].hi, 8192);
+    CHECK_EQ(picked(b[2].dom[RAD_DOMAIN_DEVICE].row), "t_gemm_any");
+    long long m = 0;
+    CHECK(b[2].dom[RAD_DOMAIN_DEVICE].geom.get_i("M", &m));
+    CHECK_EQ(m, 8192);
+}
+
 /* §7.2: the block size comes from the resolved attention kernel's constraints, not a core
  * constant. This is the accessor the block manager reads it with. */
 TEST(a_resolved_kernel_s_constraints_are_readable) {
@@ -1069,6 +1100,49 @@ TEST(libr4d_resolves_the_vision_attention_without_a_window) {
     const std::vector<Band> b = r.build_bands("attn_dense", "M", 1, 16384, g);
     CHECK(!b.empty());
     for (const Band& x : b) CHECK_EQ(picked(x.dom[RAD_DOMAIN_DEVICE].row), "attn_vit_h72_bf16");
+}
+
+/* Inkling's ragged verify passes the band's q_len alongside the actual row count. A prefill-sized
+ * bound sends eight sequences of eight rows to the unsplit decode kernel. */
+TEST(libr4d_keeps_ragged_relative_attention_in_short_bands) {
+    const std::string so = libr4d();
+    if (so.empty()) return;
+    Registry r;
+    CHECK(r.load_plugin(so, 0) >= 0);
+    Geometry g = attn_geom_pinned(16);
+    g.set_i("gqa", 3);
+    g.set_i("n_head", 24);
+    g.set_i("d_rel", 16);
+    g.set_i("extent", 1024);
+    g.set_s("q_dtype", "bf16");
+    for (const char* kv : { "bf16", "i8" }) {
+        g.set_s("kv_dtype", kv);
+        const auto bands = r.build_bands("attn_paged_rel", "q_len", 1, 2048, g);
+        const std::string kvn = std::string(kv) + "kv";
+        CHECK_EQ(band_names(bands),
+                 "8:attn_rel_h128_gqa3_" + kvn + "_short 2048:attn_rel_h128_gqa3_" + kvn + " ");
+        for (const Band& b : bands) {
+            const Resolved& dev = b.dom[RAD_DOMAIN_DEVICE];
+            long long q_len = 0;
+            CHECK(dev.geom.get_i("q_len", &q_len));
+            CHECK_EQ(q_len, b.hi);
+            /* Inkling chains its decode and verify launches; a row missing from rad_kernel_chain
+             * would run them all unchained. */
+            CHECK(dev.row && dev.row->chain);
+        }
+    }
+}
+
+TEST(libr4d_declares_relative_attention_live_prefill_splits) {
+    const std::string so = libr4d();
+    if (so.empty()) return;
+    Registry r;
+    CHECK(r.load_plugin(so, 0) >= 0);
+    const auto* rows = r.rows_for("attn_paged_rel");
+    CHECK(rows && !rows->empty());
+    if (rows)
+        for (const KernelRow* row : *rows)
+            CHECK(row->info->capabilities & RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT);
 }
 
 /* GLM-5.3-Flash's MLA at eight heads a rank: the matrix row ranks above the wave row and serves

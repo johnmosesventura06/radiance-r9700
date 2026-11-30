@@ -6,6 +6,7 @@
 #include "rad_core.h"
 #include "sched/draft_depth.h"   /* the --draft-depth-load lists */
 #include "kld.h"
+#include "cvec.h"
 #include "format/rope_override.h"
 #include "sample/host_ref.h"
 #include "server/oai.h"
@@ -97,10 +98,12 @@ static const Flag g_flags[] = {
                                         "Not with --gpu-headroom-mib" },
     { "--gpu-headroom-mib",   "N",      "VRAM left unclaimed on every card (default 96).\n"
                                         "Not with --gpu-memory-mib" },
-    { "--kv-cache-dtype",     "T",      "bf16 (default) | i8 | fp8 -- i8 halves what a token of\n"
-                                        "context costs: K and V as int8 with one scale each per token\n"
-                                        "and head. fp8 (E4M3): GLM-5.3's latent cache; DeepSeek-V4.1's\n"
-                                        "compressed latent and index keys, exact (the bf16 cache's bits)" },
+    { "--kv-cache-dtype",     "T",      "bf16 (default) | i8 | i6r | i4r | fp8 -- i8 halves what a\n"
+                                        "token of context costs: K and V as int8 with one scale each per\n"
+                                        "token and head. i4r halves i8's: K and V rotated (Hadamard) to\n"
+                                        "int4, one scale each; i6r the same at int6 (3/4 of i8's);\n"
+                                        "Qwen3.8-Flash-Next only. fp8 (E4M3): GLM-5.3's latent cache;\n"
+                                        "DeepSeek-V4.1's compressed latent and index keys, exact" },
     { "--state-cache-dtype",  "T",      "f32 (default) | f16 -- the recurrent state cache (delta net):\n"
                                         "f16 halves the state pool, its checkpoints and its traffic,\n"
                                         "and is lossy; the qwen35 plugins serve it" },
@@ -109,6 +112,11 @@ static const Flag g_flags[] = {
     "                                    off). Raised to 32768 and to what one decode step selects;\n"
     "                                    a ring that covers the context (sequences x\n"
     "                                    --max-model-len) streams nothing" },
+    { "--kv-host-tokens",     "N",      "with --kv-resident: the tokens all sequences together keep in\n"
+    "                                    the streamed group's host mirror (0, the default, is\n"
+    "                                    --max-num-seqs x --max-model-len). At least --max-model-len\n"
+    "                                    plus one step; a full mirror evicts the prefix cache, then\n"
+    "                                    preempts" },
     { "--host-pool-mib",      "N",      "pinned host tier for weights, in all: the ranks of a model\n"
     "                                    pin equal shares of it (N / --tp each)" },
     { "--host-headroom-mib",  "N",      "host RAM to leave free for the system when radiance\n"
@@ -179,6 +187,12 @@ static const Flag g_flags[] = {
     "                                    disabled -- the default, also with no flag at all -- loads\n"
     "                                    nothing: no projection op is declared, and a request that\n"
     "                                    asks for the vector is refused" },
+    { "--control-vector-slots", "N",    "hold N control vectors (1..64; 0, the default: one, found\n"
+    "                                    at startup), uploaded, re-tuned and deleted while serving\n"
+    "                                    (/admin/control-vectors); a request's `control_vector` names\n"
+    "                                    one. A file found at startup fills the slot `default`.\n"
+    "                                    Implies --control-vector off. Uploads are not kept across\n"
+    "                                    a restart or an unload" },
     { "--control-vector-variant", "NAME", "list MODEL:NAME, a name of this model whose\n"
     "                                    requests run with the control vector on; the model's\n"
     "                                    own name keeps --control-vector's default. Needs\n"
@@ -827,8 +841,9 @@ int config_parse(int argc, char** argv, Config* c) {
                         "8-bit cache (int8 K and V, a scale each per token and head)", v);
                 return RAD_E_INVAL;
             }
-            if (std::strcmp(v, "bf16") && std::strcmp(v, "i8") && std::strcmp(v, "fp8")) {
-                RAD_ERR("--kv-cache-dtype takes bf16, i8 or fp8, not '%s'", v);
+            if (std::strcmp(v, "bf16") && std::strcmp(v, "i8") && std::strcmp(v, "i6r") &&
+                std::strcmp(v, "i4r") && std::strcmp(v, "fp8")) {
+                RAD_ERR("--kv-cache-dtype takes bf16, i8, i6r, i4r or fp8, not '%s'", v);
                 return RAD_E_INVAL;
             }
             c->kv_cache_dtype = v;
@@ -842,6 +857,7 @@ int config_parse(int argc, char** argv, Config* c) {
             c->state_cache_dtype = v;
         }
         else if (S("--kv-resident"))           { if (!num(0, INT64_MAX, &c->kv_resident)) return RAD_E_INVAL; }
+        else if (S("--kv-host-tokens"))        { if (!num(0, INT64_MAX, &c->kv_host_tokens)) return RAD_E_INVAL; }
         else if (S("--host-pool-mib"))         { if (!num(0, INT64_MAX, &c->host_pool_mib)) return RAD_E_INVAL; pool_all = true; }
         else if (S("--embedding-placement") || S("--ngram-placement")) {
             const bool emb = S("--embedding-placement");
@@ -974,7 +990,9 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
             c->control_vector = v;
+            c->control_vector_given = true;
         }
+        else if (S("--control-vector-slots")) { if (!num(0, kCvecMaxSlots, &c->control_vector_slots)) return RAD_E_INVAL; }
         else if (S("--control-vector-variant")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if (!fleet::valid_name(v)) {
@@ -1615,6 +1633,15 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("--calib-corpus records into --calib-dir; give one");
         return RAD_E_INVAL;
     }
+    if (c->control_vector_slots > 0 && c->control_vector == "disabled") {
+        if (c->control_vector_given) {
+            RAD_ERR("--control-vector-slots %d with --control-vector disabled: disabled loads "
+                    "nothing, so there would be no slots; say off or on, or leave the flag out",
+                    c->control_vector_slots);
+            return RAD_E_INVAL;
+        }
+        c->control_vector = "off";
+    }
     if (!c->control_vector_variant.empty()) {
         if (c->control_vector == "disabled") {
             RAD_ERR("--control-vector-variant needs --control-vector off or on: with no vector "
@@ -1885,6 +1912,9 @@ const ShowRow kShow[] = {
     { "--state-cache-dtype",  [](const Config& c) { return c.state_cache_dtype; } },
     { "--kv-resident",        [](const Config& c) {
           return c.kv_resident > 0 ? num(c.kv_resident) : std::string("0 (off)"); } },
+    { "--kv-host-tokens",     [](const Config& c) {
+          return c.kv_host_tokens > 0 ? num(c.kv_host_tokens)
+                                      : std::string("0 (--max-num-seqs x --max-model-len)"); } },
     { "--host-pool-mib",      [](const Config& c) { return num(c.host_pool_mib * std::max(c.tp, 1)); } },
     { "--host-headroom-mib",  [](const Config& c) { return num(c.host_headroom_mib); } },
     { "--embedding-placement", [](const Config& c) { return std::string(table_placement_name(c.embedding_placement)); } },
@@ -1924,6 +1954,9 @@ const ShowRow kShow[] = {
     { "--control-vector",     [](const Config& c) { return c.control_vector; } },
     { "--control-vector-variant", [](const Config& c) {
           return or_none(c.control_vector_variant, "none: no variant listed"); } },
+    { "--control-vector-slots", [](const Config& c) {
+          return c.control_vector_slots > 0 ? num(c.control_vector_slots)
+                                            : std::string("0 (one vector, found at startup)"); } },
     { "--deterministic",      [](const Config& c) { return onoff(c.deterministic); } },
     { "--checkpoint-interval", [](const Config& c) { return num(c.checkpoint_interval); } },
     { "--prefill-span",       [](const Config& c) { return num(c.prefill_span); } },

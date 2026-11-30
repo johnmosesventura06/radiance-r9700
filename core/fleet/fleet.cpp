@@ -299,6 +299,17 @@ struct SetOnExit {
     ~SetOnExit() { e.store(true, std::memory_order_release); }
 };
 
+/* Re-entrant clock for swap-hold: the outermost wait starts it and clears it on exit. */
+struct WaitClock {
+    std::atomic<uint64_t>& t;
+    bool mine = false;
+    explicit WaitClock(std::atomic<uint64_t>& at) : t(at) {
+        uint64_t zero = 0;
+        mine = t.compare_exchange_strong(zero, rad_mono_ns());
+    }
+    ~WaitClock() { if (mine) t.store(0); }
+};
+
 }  // namespace
 
 std::string unsupported(const FleetConfig& fc) {
@@ -342,6 +353,7 @@ public:
 private:
     friend struct FleetHostFillTestAccess;
     friend struct FleetMemoryTestAccess;
+    friend struct FleetSwapHoldTestAccess;
     struct Model;
 
     /* The broker one load hands its engine: the fleet's grant, for that model. */
@@ -384,6 +396,8 @@ private:
         std::atomic<int>                   op{ kIdle };
         std::atomic<bool>                  waiting{ false };   /* in make_room_waiting */
         std::atomic<bool>                  waiting_host{ false };   /* in load_host_room's wait */
+        /* When this model began waiting for room (VRAM or host), 0 while it is not waiting. */
+        std::atomic<uint64_t>              wait_since_ns{ 0 };
         /* Loaded by the warm-up and named by no request since (§8.6): its load takes room only
          * from free memory and other such models, and gives up quietly where there is none. */
         std::atomic<bool>                  warm{ false };
@@ -409,6 +423,7 @@ private:
         bool        in_place = false;
         double      load_s = 0, park_s = 0, restore_s = 0;
         int64_t     filled = 0;          /* bytes read into host memory from the disk tier, this park */
+        int64_t     max_in_flight_override = 0; /* set via POST /admin/models/<name>/max-in-flight */
         uint64_t    promote_ns = 0;      /* when a pass last tried to move its live rest onto the cards */
         double      fill_s = 0;
         /* kYield: what to free on each card, and for whose experts (Fleet::xflex_tick). */
@@ -491,6 +506,8 @@ private:
      * instead of giving its cards back for each request of another (ping-pong). Four times what
      * coming back costs it, within [5 s, 30 s]. */
     bool   in_quantum(const Model& m, const server::Front::Activity& a, uint64_t now) const;
+    /* in_quantum, or swap-hold: `m` is busy and `waiter` has waited less than swap-hold. */
+    bool   swap_held(const Model& m, const server::Front::Activity& a, const Model* waiter, uint64_t now) const;
     bool   take_from(Model& victim, const std::map<int, int64_t>& want, const std::string& why);
     bool   unload(Model& m, int64_t drain_ms, const std::string& why);
     /* 1 when `want` left, 0 when less could leave (nothing more to page out), -1 when the model
@@ -761,7 +778,7 @@ std::vector<Resident> Fleet::residents(const Model* except) {
         r.priority = m.entry.priority;
         r.pin = m.entry.pin;
         r.busy = a.leases > 0 || a.waiting > 0;
-        r.keep = in_quantum(m, a, now);
+        r.keep = swap_held(m, a, except, now);
         r.idle_s = a.last_used_ns && now > a.last_used_ns ? (double)(now - a.last_used_ns) * 1e-9 : 0;
         r.restore_s = m.parked ? std::max(m.restore_s, 0.1) : (m.load_s > 0 ? m.load_s : 5.0);
         v.push_back(r);
@@ -1056,20 +1073,23 @@ void Fleet::reclaim_flex(const Model& m, const std::map<int, int64_t>& need) {
     int64_t sh = short_by();
     for (int pass = 0; pass < 2 && sh > 0; ++pass) {
         const bool experts = pass == 0;
-        std::vector<Model*> c;
+        struct Cand { Model* m; int priority; int leases; };
+        std::vector<Cand> c;
         for (auto& mp : models_) {
             Model& o = *mp;
             if (&o == &m || !o.engine || o.parked || !o.resident || o.op.load() != kIdle) continue;
             if (experts ? o.engine->expert_flex_bytes() <= 0
                         : o.entry.priority > m.entry.priority || o.engine->flex_bytes() <= 0)
                 continue;
-            if (touches(o.cards, need)) c.push_back(&o);
+            if (touches(o.cards, need))
+                c.push_back(Cand{ &o, o.entry.priority, (int)front_.activity(o.entry.name).leases });
         }
-        std::sort(c.begin(), c.end(), [&](Model* a, Model* b) {
-            if (a->entry.priority != b->entry.priority) return a->entry.priority < b->entry.priority;
-            return front_.activity(a->entry.name).leases < front_.activity(b->entry.name).leases;
+        std::sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) {
+            if (a.priority != b.priority) return a.priority < b.priority;
+            return a.leases < b.leases;
         });
-        for (Model* o : c) {
+        for (const Cand& item : c) {
+            Model* o = item.m;
             if (sh <= 0) break;
             const bool preempt = !experts && o->entry.priority < m.entry.priority;
             const int64_t got = o->engine->flex_release(sh, preempt, 10000, /*kv=*/!experts);
@@ -1232,6 +1252,16 @@ bool Fleet::in_quantum(const Model& m, const server::Front::Activity& a, uint64_
     return now > m.on_ns && (double)(now - m.on_ns) * 1e-9 < q;
 }
 
+bool Fleet::swap_held(const Model& m, const server::Front::Activity& a, const Model* waiter, uint64_t now) const {
+    if (in_quantum(m, a, now)) return true;
+    if (fc_.swap_hold_ms <= 0 || !waiter || m.parked || !m.resident || !m.engine || m.entry.pin) return false;
+    if (a.leases <= 0 && a.waiting <= 0) return false;
+    /* `since == 0` occurs during card selection (choose_cards) before a load wait begins;
+     * `since > now` handles a clock started after `now` was captured. */
+    const uint64_t since = waiter->wait_since_ns.load(std::memory_order_relaxed);
+    return since == 0 || since > now || (now - since) / 1000000ull < (uint64_t)fc_.swap_hold_ms;
+}
+
 int Fleet::passing_on(const Model& m, const std::map<int, int64_t>& need) {
     const uint64_t now = rad_mono_ns();
     std::vector<server::Front::Activity> act(models_.size());
@@ -1248,7 +1278,7 @@ int Fleet::passing_on(const Model& m, const std::map<int, int64_t>& need) {
         else return 2;
     }
     for (size_t i = 0; i < models_.size(); ++i)
-        if (models_[i].get() != &m && near(models_[i]->cards) && in_quantum(*models_[i], act[i], now))
+        if (models_[i].get() != &m && near(models_[i]->cards) && swap_held(*models_[i], act[i], &m, now))
             return 2;
     for (const Reservation& r : reserved_)
         if (r.m != &m && r.claim > 0 && !r.m->starting.load() && near(r.cards)) return 2;
@@ -1263,6 +1293,7 @@ int Fleet::make_room_waiting(Model& m, const std::map<int, int64_t>& need, std::
     auto still_since = t0;
     bool said = false, closed_queues = false;
     const Raised flag(m.waiting);
+    const WaitClock wait_clock(m.wait_since_ns);
     /* The cards' free figures at the last look. Memory a model gave back is counted free only as
      * the driver's wipe reaches it, some GiB a second: after the tens of GiB a large model's
      * room takes (every other model unloaded for MiniMax-H3) the figure rises for longer than
@@ -1652,6 +1683,7 @@ bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
      * VRAM here, which what pins the memory may be waiting for, and the failed start lets go of it. */
     const int64_t tries = warm ? 1 : own == 0 ? std::max<int64_t>(fc_.load_timeout_ms / 200, 300) : 300;
     const Raised flag(m.waiting_host);
+    const WaitClock wait_clock(m.wait_since_ns);
     for (int64_t i = 0; i < tries && !ok && !g_stop.load(); ++i) {
         /* As in load_op: without a load in flight beside this one the figure is exact, and parked
          * and idle models give their host memory at once. */
@@ -1766,22 +1798,32 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
                  * that has answered since it came on is idle. */
                 if (a.last_used_ns >= m->on_ns || now - m->on_ns > 10000000000ull)
                     idle.push_back(m.get());
-            } else if (take_busy && !in_quantum(*m, a, now)) {
+            } else if (take_busy && !swap_held(*m, a, keep, now)) {
+                /* `keep` is the waiting model whose wait_since_ns bounds swap-hold. */
                 busy.push_back(m.get());
             }
         }
         /* What frees the most first: unloading a small model for a load that wants tens of GiB
-         * costs its next request a load and brings the room no nearer. */
-        auto most_first = [&](Model* a, Model* b) {
-            const int64_t x = a->engine->host_pinned_bytes(), y = b->engine->host_pinned_bytes();
-            if (x != y) return x > y;
-            return front_.activity(a->entry.name).last_used_ns < front_.activity(b->entry.name).last_used_ns;
+         * costs its next request a load and brings the room no nearer. Snapshot keys before sort. */
+        struct HostCand { Model* m; int64_t pinned; uint64_t last_used_ns; bool busy; };
+        auto sort_cands = [&](const std::vector<Model*>& src, bool is_busy) {
+            std::vector<HostCand> out;
+            out.reserve(src.size());
+            for (Model* m : src)
+                out.push_back(HostCand{ m, m->engine ? m->engine->host_pinned_bytes() : 0,
+                                        front_.activity(m->entry.name).last_used_ns, is_busy });
+            std::sort(out.begin(), out.end(), [](const HostCand& a, const HostCand& b) {
+                if (a.pinned != b.pinned) return a.pinned > b.pinned;
+                return a.last_used_ns < b.last_used_ns;
+            });
+            return out;
         };
-        std::sort(idle.begin(), idle.end(), most_first);
-        std::sort(busy.begin(), busy.end(), most_first);
-        idle.insert(idle.end(), busy.begin(), busy.end());
-        for (Model* m : idle) {
-            const bool at_work = std::find(busy.begin(), busy.end(), m) != busy.end();
+        std::vector<HostCand> ordered = sort_cands(idle, false);
+        std::vector<HostCand> ordered_busy = sort_cands(busy, true);
+        ordered.insert(ordered.end(), ordered_busy.begin(), ordered_busy.end());
+        for (const HostCand& hc : ordered) {
+            Model* m = hc.m;
+            const bool at_work = hc.busy;
             int expect = kIdle;
             if (!m->op.compare_exchange_strong(expect, kUnload)) continue;
             join_spill(*m);
@@ -1956,6 +1998,11 @@ void Fleet::fill_op(Model& m) {
 }
 
 void Fleet::restore_op(Model& m) {
+    if (!m.engine) {
+        load_op(m);
+        return;
+    }
+    if (!m.parked) return;
     const auto t0 = std::chrono::steady_clock::now();
     front_.loading(m.entry.name);
     const InFlight in_flight(loads_in_flight_);
@@ -1978,6 +2025,9 @@ void Fleet::restore_op(Model& m) {
     std::unique_lock<std::recursive_mutex> room(room_mu_, std::defer_lock);
     int rrc = RAD_OK;
     bool yielded = false;
+    /* Held across restore_op (including any fallback into load_op) so one request's total wait
+     * never gets a second swap-hold window. */
+    const WaitClock wait_clock(m.wait_since_ns);
     for (;;) {
         /* Until it has given way, it waits a short while at a time, so the check below runs. */
         (void)make_room_waiting(m, need, &why, {}, yielded ? -1 : 2000);
@@ -2109,12 +2159,16 @@ void Fleet::load_op(Model& m) {
         std::atomic<int64_t>* mine;
         ~Unreserve() { r->fetch_sub(mine->exchange(0)); }
     } unreserve{ &host_reserve_, &m.pools_held };
+    /* One WaitClock spans the entire load_op after choose_cards (host-pool wait, VRAM-guess wait,
+     * and grant/host waits during engine bring-up) so sequential waits share one swap-hold bound. */
+    std::optional<WaitClock> wait_clock;
     {
         std::unique_lock<std::recursive_mutex> room(room_mu_);
         if (!choose_cards(m, cfg, &chosen, &why)) {
             fail(m, why);
             return;
         }
+        wait_clock.emplace(m.wait_since_ns);
         if (use_broker()) {
             /* The engine pins its own host pools at bring-up (an expert host pool on every rank,
              * a checkpoint store): parked copies make way first, so the host keeps its floor. A
@@ -2232,6 +2286,15 @@ void Fleet::load_op(Model& m) {
         return;
     }
     m.room_retries = 0;
+    {
+        int64_t cap = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cap = m.max_in_flight_override > 0 ? m.max_in_flight_override : fc_.max_in_flight;
+        }
+        if (cap > 0 && e->max_seqs() > 0)
+            (void)e->set_max_in_flight(std::min<int64_t>(cap, e->max_seqs()));
+    }
     Engine* raw = e.get();
     m.ended = std::make_shared<std::atomic<bool>>(false);
     m.serve = std::thread([raw, done = m.ended, w = std::move(watch)]() mutable {
@@ -2387,6 +2450,7 @@ void Fleet::fill_tick() {
 void Fleet::promote_tick() {
     const uint64_t now = rad_mono_ns();
     for (auto& mp : models_) {
+        std::lock_guard<std::recursive_mutex> room(room_mu_);
         Model& m = *mp;
         if (!m.engine || !m.resident || m.parked || m.op.load() != kIdle) continue;
         if (now - m.promote_ns < 5000000000ull) continue;
@@ -2420,6 +2484,7 @@ void Fleet::xflex_tick() {
     if (loads_in_flight_.load() > 0) return;
     for (auto& mp : models_)
         if (mp->op.load() == kYield) return;
+    std::lock_guard<std::recursive_mutex> room(room_mu_);
     for (auto& mp : models_) {
         Model& m = *mp;
         if (!m.engine || m.parked || !m.resident || m.op.load() != kIdle) continue;
@@ -2484,21 +2549,29 @@ void Fleet::yield_op(Model& m) {
 void Fleet::reap() {
     for (auto& mp : models_) {
         Model& m = *mp;
-        if (m.op.load() != kIdle || !m.engine || !m.ended || !m.ended->load()) continue;
-        if (m.serve.joinable()) m.serve.join();
-        join_spill(m);   /* the background copy thread holds the engine */
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            m.engine.reset();
+        if (m.op.load() != kIdle) continue;
+        std::lock_guard<std::recursive_mutex> room(room_mu_);
+        if (!m.engine || !m.ended || !m.ended->load()) continue;
+        int idle = kIdle;
+        if (!m.op.compare_exchange_strong(idle, kUnload)) continue;
+        if (m.engine && m.ended && m.ended->load()) {
+            if (m.serve.joinable()) m.serve.join();
+            join_spill(m);   /* the background copy thread holds the engine */
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                m.engine.reset();
+            }
+            front_.detach(m.entry.name, 0);
+            fail(m, "it stopped while serving (see the log)");
         }
-        front_.detach(m.entry.name, 0);
-        fail(m, "it stopped while serving (see the log)");
+        m.op.store(kIdle);
     }
 }
 
 void Fleet::ttl_tick() {
     const uint64_t now = rad_mono_ns();
     for (auto& mp : models_) {
+        std::lock_guard<std::recursive_mutex> room(room_mu_);
         Model& m = *mp;
         if (!m.engine || m.parked || m.entry.pin || m.entry.ttl_ms <= 0 || m.op.load() != kIdle) continue;
         const server::Front::Activity a = front_.activity(m.entry.name);
@@ -2561,7 +2634,10 @@ std::string Fleet::reload() {
                 std::lock_guard<std::mutex> lk(mu_);
                 models_.push_back(std::move(nm));
             }
-            front_.add(e.name, e.aliases, nf.load_timeout_ms, required);
+            /* Empty members: a name a reload turned back into a model loses its routing in the
+             * same lock hold that registers it -- no request can see it registered but unrouted. */
+            front_.add(e.name, e.aliases, nf.load_timeout_ms, required, {},
+                       e.cfg.control_vector_slots > 0);
             RAD_INFO("model %s: added", e.name.c_str());
             continue;
         }
@@ -2576,10 +2652,36 @@ std::string Fleet::reload() {
             std::lock_guard<std::mutex> lk(mu_);
             m->entry = e;
         }
-        front_.update(e.name, e.aliases, nf.load_timeout_ms, required);
+        front_.update(e.name, e.aliases, nf.load_timeout_ms, required,
+                      e.cfg.control_vector_slots > 0);
     }
+    /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
+    for (const VirtualEntry& v : nf.virtuals)
+        front_.add(v.name, v.aliases, nf.load_timeout_ms, false, v.members);
+    for (const VirtualEntry& v : fc_.virtuals)
+        if (!std::any_of(nf.virtuals.begin(), nf.virtuals.end(),
+                         [&](const VirtualEntry& w) { return w.name == v.name; }) &&
+            /* A name the new file turned back into a model keeps its entry: the model loop
+             * above re-registered it and cleared its routing. Removing it here would 404 the
+             * model the file just described. */
+            !std::any_of(nf.models.begin(), nf.models.end(),
+                         [&](const ModelEntry& m) { return m.name == v.name; })) {
+            front_.remove(v.name);
+            RAD_INFO("virtual id %s: removed", v.name.c_str());
+        }
     fc_ = std::move(nf);
     publish_view();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& mp : models_) {
+            if (!mp->engine || mp->max_in_flight_override > 0 || mp->engine->max_seqs() <= 0)
+                continue;
+            const int64_t target = fc_.max_in_flight > 0
+                ? std::min<int64_t>(fc_.max_in_flight, mp->engine->max_seqs())
+                : mp->engine->max_seqs();
+            (void)mp->engine->set_max_in_flight(target);
+        }
+    }
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
     dev_pinned_numa_node.store(fc_.pinned_numa_node, std::memory_order_relaxed);
     for (const ModelEntry& e : fc_.models)
@@ -2680,7 +2782,15 @@ json Fleet::placement(const std::string& name) {
         /* What it pins beside its copies while it has an engine: its host pools, its tables in
          * host memory and its prefix cache's host tier. */
         j["host_pinned_bytes"] = m->engine->host_pinned_bytes();
+        if (m->engine->max_seqs() > 0) {
+            j["max_in_flight"] = m->engine->max_in_flight();
+            j["max_num_seqs"]  = m->engine->max_seqs();
+        }
         if (m->parked) j["drive_bytes"] = dev_page_fillable(m->engine->owner());
+    } else if (e.cfg.max_seqs > 0) {
+        const int64_t cap = m->max_in_flight_override > 0 ? m->max_in_flight_override : fc_.max_in_flight;
+        j["max_in_flight"] = cap > 0 ? std::min<int64_t>(cap, e.cfg.max_seqs) : e.cfg.max_seqs;
+        j["max_num_seqs"]  = e.cfg.max_seqs;
     }
     j["park"] = {
         { "ram", e.park.ram == ParkSpec::Ram::Required ? "required"
@@ -2769,6 +2879,9 @@ void Fleet::history_loop() {
             history_.fleet_sample(f, t, f.dump());
         }
         for (const std::string& n : front_.names()) {
+            /* A virtual id owns no engine and no stats: its member is sampled under its own
+             * name already, and a second copy of those numbers would only double the charts. */
+            if (front_.is_virtual(n)) continue;
             const bool is_open = front_.activity(n).state == server::Front::State::Open;
             if (!is_open) {
                 if (open.erase(n) || row) {
@@ -2890,7 +3003,9 @@ json Fleet::status() {
 }
 
 bool Fleet::operator_ok(const server::HttpRequest& q) const {
-    return !op_.api_key.empty() || server::local_operator(q, op_.host, op_.allow_hosts);
+    return op_.api_key.empty()
+        ? server::local_operator(q, op_.host, op_.allow_hosts)
+        : (q.authenticated || q.raw_peer.empty());
 }
 
 void Fleet::add_routes() {
@@ -2945,6 +3060,14 @@ void Fleet::add_routes() {
         bool known = false;
         for (const std::string& n : front_.names()) known |= n == name;
         if (!known) return bad(q, 404, "no model '" + name + "' is configured");
+        if (front_.is_virtual(name)) {
+            std::string members;
+            for (const std::string& m : front_.virtual_members(name))
+                members += (members.empty() ? "" : ", ") + m;
+            return bad(q, 409, "'" + name + "' is a virtual id: load, park, unload, pin or unpin "
+                                          "one of its members" +
+                                          (members.empty() ? "" : " (" + members + ")"));
+        }
         if (action == "load") {
             front_.retry(name);
             demand(name);
@@ -3001,7 +3124,35 @@ void Fleet::add_routes() {
             if (pin) demand(name);
             return ok({ { "id", name }, { "pinned", pin } });
         }
-        return bad(q, 404, "no admin action '" + action + "'; load, park, unload, pin or unpin");
+        if (action == "max-in-flight") {
+            if (q.body.size() > 4096)
+                return bad(q, 400, "request body too large");
+            const json body = json::parse(q.body, nullptr, false);
+            if (body.is_discarded() || !body.is_object() ||
+                !body.contains("max_in_flight") || !body["max_in_flight"].is_number_integer())
+                return bad(q, 400, "body must be a JSON object with an integer `max_in_flight`");
+            const int64_t want = body["max_in_flight"].get<int64_t>();
+            int64_t ceiling = 0;
+            std::shared_ptr<Engine> eng;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                Model* m = find(name);
+                if (!m) return bad(q, 404, "no model '" + name + "' is configured");
+                eng = m->engine;
+                ceiling = eng ? eng->max_seqs() : m->entry.cfg.max_seqs;
+                if (ceiling <= 0)
+                    return bad(q, 409, "model '" + name + "' has no resolved max_num_seqs yet; load it first");
+                if (want < 1 || want > ceiling)
+                    return bad(q, 400, fmt("max_in_flight must be between 1 and max_num_seqs (%lld)",
+                                           (long long)ceiling));
+                m->max_in_flight_override = want;
+            }
+            if (eng) (void)eng->set_max_in_flight(want);
+            const server::Front::Activity act = front_.activity(name);
+            return ok({ { "id", name }, { "max_in_flight", want }, { "max_num_seqs", ceiling },
+                        { "waiting", act.waiting } });
+        }
+        return bad(q, 404, "no admin action '" + action + "'; load, park, unload, pin, unpin or max-in-flight");
     });
     front_.route("POST", "/admin/reload", [this, guard, ok, bad, run_cmd](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
@@ -3036,9 +3187,15 @@ void Fleet::loop() {
             if (g_stop.load()) break;
             Model* m = find(n);
             if (!m) continue;
-            if (m->engine && !m->parked) continue;   /* serving already */
+            bool has_engine = false, is_parked = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                has_engine = m->engine != nullptr;
+                is_parked = m->parked;
+            }
+            if (has_engine && !is_parked) continue;   /* serving already */
             /* Every model's work runs on its own worker: a restore never waits behind a load. */
-            if (!start_op(*m, m->engine && m->parked ? kRestore : kLoad)) waiting.push_back(n);
+            if (!start_op(*m, has_engine && is_parked ? kRestore : kLoad)) waiting.push_back(n);
         }
         for (auto& m : models_)
             if (m->op.load() == kIdle && m->worker.joinable()) m->worker.join();
@@ -3160,9 +3317,14 @@ int Fleet::run() {
     std::vector<std::string> preload;
     for (const ModelEntry& e : fc_.models) {
         const bool required = e.pin || fc_.models.size() == 1;
-        front_.add(e.name, e.aliases, fc_.load_timeout_ms, required);
+        front_.add(e.name, e.aliases, fc_.load_timeout_ms, required, {},
+                   e.cfg.control_vector_slots > 0);
         if (required) preload.push_back(e.name);
     }
+    /* Virtual ids (docs/MULTIMODEL.md §8.5) join after the models: their members must be entries
+     * too, and a virtual name of its own loads nothing until a request routes through it. */
+    for (const VirtualEntry& v : fc_.virtuals)
+        front_.add(v.name, v.aliases, fc_.load_timeout_ms, false, v.members);
     front_.set_demand([this](const std::string& n) { demand(n); });
     /* The guarded routes wake models only for callers their own handlers would admit: the same
      * operator_ok predicate add_routes' guard reads, keyed deployments always. */

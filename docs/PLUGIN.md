@@ -8,9 +8,10 @@ links nothing of radiance's:
 - a **quantiser** turns a checkpoint's weights into the planes of an encoding, for `rad-convert`.
 
 A plugin is compiled against the installed `abi/` headers alone, so a third party can ship one
-without building the engine. The in-tree plugins (libr4d, libref, libavx, libquant, every
-architecture, and the plugins under `plugin/`: spechub, glm and the EXL3-V3 set exl3i, exl3quant,
-qwen35_exl3 and gemma4_exl3) use the same interface: each is built with `rad_add_plugin`, builds on
+without building the engine. The in-tree plugins (libr4d, libhalo, libr3d, libref, libavx,
+libquant, every architecture, and the plugins under `plugin/`: spechub, glm, lora_plain, and the
+EXL3-V3 set exl3i, exl3quant, qwen35_exl3 and gemma4_exl3) use the same interface: each is built
+with `rad_add_plugin`, builds on
 its own against an installed radiance, and is found and ranked by what it declares, never by its
 name. `ctest -L oot` (`tests/oot_plugins.sh`) rebuilds them out of tree against an installed prefix
 (the device libraries, libr4d and exl3i, only when given a HIP compiler) and requires the
@@ -114,6 +115,19 @@ machine, measured at launch`). Every libr4d collective carries it and has a `_ho
 `device.p2p == 0` that exchanges through pinned host memory, so exactly one of the pair matches any
 machine. A machine fact changes no tuning key. A tool selecting without an engine has measured
 nothing, so such a kernel is not selected there.
+
+**Capabilities.** `capabilities` is a bit set of things the engine may rely on beyond the op's
+contract; 0, the default of a zeroed row, claims none.
+`RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT`: the row's launch grid can depend on live seqused during
+prefill. `RAD_KERNEL_CAP_CVEC_ROW_OFFSET`, for an `hc_project` row: a positive row switch names that
+row's direction, the `n` floats at `v + (on - 1)` ([OPS.md](OPS.md)). Every `hc_project` row a
+model resolves to must set it for `control-vector-slots` ([GUIDE.md](GUIDE.md) §4.10); a row
+without it reads `on` as a flag and would project every slot along slot 0, so startup is refused
+naming the row. `RAD_KERNEL_CAP_CVEC_ADD`, for an `hc_project` row: a negative row switch applies
+additive steering `h[s] += scale * d` with `d` at `v + (-on - 1)`. Checked only when an additive
+vector is loaded or uploaded, so project-only setups remain compatible with older kernel plugins. Slot mode also assumes that an architecture consumes `RadBuildCtx::cvec` only
+through `hc_project`: the row's switch is the one thing that names a slot, so another op reading
+the table would read slot 0's block for every request, and nothing checks for that.
 
 **Priority.** `priority` breaks ties within one plugin, highest first, then declaration order.
 Between plugins the hierarchy is absolute: the first plugin in `server.kernels` order with any matching

@@ -1,7 +1,7 @@
 # deepseek41-iq2xxs-d2.recipe -- deepseek41-iq2xxs.recipe with the DSpark drafter routed experts (blk.40-42) at
 # ggml iq2_xxs, the trunk own quant (the drafter is better on the native quant of the actual model; and 4x fewer bytes
 # than q8_0 a drafter pass). iq2_xxs needs importance; no imatrix run covers the drafter, so convert with
-# ~/notes/r9700-strata/draft/make-drafter-imatrix.py output (gate_up: ffn_norm gain^2, down: uniform). Build with --reuse ds41-iq2xxs.rad.
+# a drafter imatrix (gate_up: ffn_norm gain^2, down: uniform). Build with --reuse ds41-iq2xxs.rad.
 #
 # deepseek41-iq2xxs.recipe -- deepseek41-iq3xxs.recipe with every TRUNK routed expert
 # (blk.0-39 gate_up + down) at ggml iq2_xxs (2.06 bpw, needs --imatrix); drafter experts (blk.40-42) stay q8_0; rest unchanged.

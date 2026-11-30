@@ -402,6 +402,13 @@ void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& bloc
     if (!host_on()) return;
     std::lock_guard lk(mu_);
     Rec& r = recs_[key];
+    if (r.pending && r.doomed) {
+        r.reborn = true;
+        r.reborn_blocks = blocks;
+        r.reborn_ns = now_ns;
+        r.reborn_depth = depth;
+        return;
+    }
     if (r.tier == KVTier::Device && !r.pending) r.blocks = blocks;
     /* What the disk slot's header and the journal carry. */
     if (disk_ && toks && n_tok > 0 && n_tok <= kKJTokens && r.n_tok == 0) {
@@ -484,6 +491,8 @@ void IdleTiers::forget(const BlockHash& key) {
     if (r.pending) {
         /* Mid-transfer: erasing now would be a use-after-free. report() cleans up. */
         r.doomed = true;
+        r.reborn = false;
+        r.reborn_blocks.clear();
         return;
     }
     unlist(r);
@@ -754,6 +763,17 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
          * until it reports. Free each distinct slot once. */
         if (job.host_slot >= 0 && job.host_slot != r.host_slot) give_slot(job.host_slot);
         free_host(r);
+        if (r.reborn) {
+            r.doomed = false;
+            r.reborn = false;
+            r.tier = KVTier::Device;
+            r.blocks = std::move(r.reborn_blocks);
+            r.reborn_blocks.clear();
+            r.depth = r.reborn_depth;
+            touch(job.key, r, r.reborn_ns);
+            queue_copy(job.key, r);
+            return;
+        }
         recs_.erase(it);
         return;
     }
@@ -932,6 +952,12 @@ void IdleTiers::find_sessions(const std::string& label, uint64_t id,
         c.chain = kv.second.chain;
         out->push_back(std::move(c));
     }
+}
+
+void IdleTiers::for_each_session(
+        const std::function<void(uint64_t, const std::vector<BlockHash>&)>& f) const {
+    std::lock_guard lk(mu_);
+    for (const auto& kv : sessions_) f(kv.first, kv.second.chain);
 }
 
 int64_t IdleTiers::shared_prefix_blocks(const std::vector<BlockHash>& chain,

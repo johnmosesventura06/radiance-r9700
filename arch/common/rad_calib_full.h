@@ -9,9 +9,10 @@
  * row. An input every rank holds whole (a norm's output) is read where it is.
  *
  * One rank records each layer (layer % world), so the Gram work and the host memory split
- * evenly. Its f32 scratch receives one step's sum for one input (`gram_accum` with `upper` 1: H is
- * symmetric and only k2 >= k1 is kept), whose upper triangle is copied to a pinned square and which
- * is zeroed for the next input, all in stream order. A worker thread waits on the copy's event and adds the square to a
+ * evenly. Its f32 scratch is zeroed (it is arena memory, which is not zeroed when it is allocated,
+ * and `gram_accum` adds to what it finds), receives one step's sum for one input (`upper` 1: H is
+ * symmetric and only k2 >= k1 is kept), and its upper triangle is copied to a pinned square, all in
+ * stream order. A worker thread waits on the copy's event and adds the square to a
  * host accumulator holding the upper triangle packed row by row (k(k+1)/2 f32), while the rank goes
  * on issuing the step: two squares alternate, so the rank waits only when the adds fall two Grams
  * behind. Syncing and adding on the rank's own thread instead left the card idle for every add, 16
@@ -58,6 +59,7 @@ struct CalibFull {
         rad_op      op_gather = 0;     /* the columns of every rank into `gathered`; 0 when replicated */
         rad_op      op_gram = 0;       /* declared on the owner only */
         bool        owner = false;
+        int64_t     col0 = 0;          /* a replicated input's first column in `local` (a slice of a wider buffer) */
         rad_buf     q8 = 0, s8 = 0;    /* site_i8: the int8 codes and their f32 (row, 128) scales */
         uint32_t    domain = 0;        /* site_i8: the codes' rotation width, 0 for none */
         std::vector<float> tri;        /* the owner's accumulator, upper triangle packed */
@@ -67,6 +69,10 @@ struct CalibFull {
     const char* dir = nullptr;
     int         rank = 0, world = 1;
     int64_t     lo = 0, hi = 0;        /* layers recorded */
+    /* The ranks that record: layer l is recorded by rank l % own_world. 0 is every rank. A plugin
+     * with ranks that hold no activations of a block (ERNIE-5.5's attention-zero rank) states the
+     * ranks that do. */
+    int         own_world = 0;
     long long   target = 0, seen = 0;
     bool        written = false;
     rad_buf     gathered = 0;          /* [max_tok, widest split input] bf16 */
@@ -93,7 +99,7 @@ struct CalibFull {
 
     /* Whether this run records layer l. */
     bool records(int64_t l) const { return on && l >= lo && l < hi; }
-    int  owner_of(int64_t l) const { return (int)(l % world); }
+    int  owner_of(int64_t l) const { return (int)(l % (own_world > 0 ? own_world : world)); }
 
     /* From the build context: nothing unless --calib-dir is set. `widest_split` and `widest` are
      * the largest split input and the largest input of any recorded site, which size the gather
@@ -129,19 +135,27 @@ struct CalibFull {
     }
 
     /* One input of layer `layer` (-1: the lm_head's, recorded by rank 0). `local` is the rank's
-     * part, `k_local` its width; the input is split across ranks when k_local * world == K. */
+     * part, `k_local` its width; the input is split across ranks when k_local * world == K.
+     *
+     * `part_world` (a split input only): the ranks that hold a part, when fewer than the world
+     * (K == k_local * part_world). Every rank still joins the gather, the others with any buffer
+     * of k_local columns, and the Gram reads the first K columns of the gathered row.
+     * `col0` (a replicated input): the input is columns [col0, col0 + K) of the wider `local`. */
     int site(RadBuilder* b, const Geom& g, int64_t layer, std::string stem, std::string linears,
-             rad_buf local, int64_t k_local, int64_t K) {
+             rad_buf local, int64_t k_local, int64_t K, int part_world = 0, int64_t col0 = 0) {
         Site s;
         s.stem    = std::move(stem);
         s.linears = std::move(linears);
         s.local   = local;
         s.K       = K;
         s.k_local = k_local;
+        s.col0    = col0;
         s.owner   = (layer < 0 ? 0 : owner_of(layer)) == rank;
         const bool split = k_local != K;
         if (split) {
-            if (k_local * world != K || !gathered || K > gather_w) return RAD_E_INVAL;
+            if (k_local * (part_world > 0 ? part_world : world) != K || !gathered ||
+                k_local * world > gather_w)
+                return RAD_E_INVAL;
             s.op_gather = rw(b, RAD_OP(b, "all_gather",
                                  RAD_PARAMS(RAD_INT("world_size", world),
                                             RAD_RANGE("numel", k_local, g.max_tok * k_local),
@@ -190,13 +204,14 @@ struct CalibFull {
         return RAD_OK;
     }
 
-    /* Site `i` over a step's T rows: gather (every rank), then on the owner the Gram into the
-     * scratch, copied to a free square, the scratch zeroed, and the square handed to the worker. */
+    /* Site `i` over a step's T rows: gather (every rank), then on the owner the scratch zeroed,
+     * the Gram into it, copied to a free square, and the square handed to the worker. */
     void tap(RadCtx* c, size_t i, int64_t T) {
         Site& s = sites[i];
-        RadOperand a = brows(s.local, T);
+        RadOperand a = s.col0 ? bcol(s.local, s.col0, s.K, T) : brows(s.local, T);
         if (s.op_gather) {
-            RAD_ISSUE_N(c, s.op_gather, T * s.k_local, brows(s.local, T), bcol(gathered, 0, s.K, T));
+            RAD_ISSUE_N(c, s.op_gather, T * s.k_local, brows(s.local, T),
+                        bcol(gathered, 0, s.k_local * world, T));
             a = bcol(gathered, 0, s.K, T);
         }
         if (!s.owner) return;
@@ -220,6 +235,13 @@ struct CalibFull {
             }
         }
         const int64_t K = s.K;
+        /* Before the Gram, not after: nothing else has zeroed the scratch when the first input
+         * of a run arrives, nor the part past it when a wider one does, and a Gram summed onto
+         * what the card's memory held is NaNs and 3.4e38 in a file of the right size. */
+        if (rad_memset_async(dev, 0, K * K * 4, rad_stream(c)) < 0) {
+            rad_step_fail(c, "calibration: zeroing the scratch failed");
+            return;
+        }
         if (s.q8)
             RAD_ISSUE_N(c, s.op_gram, T, brows(s.q8, T), brows(s.s8, T), praw2(dev, RAD_F32, K, K));
         else
@@ -233,8 +255,7 @@ struct CalibFull {
         for (int64_t r = 0; r < K && ok; r += kBand)
             ok = rad_memcpy_2d_async(q.square[k] + r * K + r, K * 4, dev + r * K + r, K * 4,
                                      (K - r) * 4, std::min(kBand, K - r), rad_stream(c)) >= 0;
-        if (!ok || rad_memset_async(dev, 0, K * K * 4, rad_stream(c)) < 0 ||
-            rad_event_record(q.copied[k], rad_stream(c)) < 0) {
+        if (!ok || rad_event_record(q.copied[k], rad_stream(c)) < 0) {
             rad_step_fail(c, "calibration: copying a Gram back failed");
             return;
         }

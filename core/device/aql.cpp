@@ -690,7 +690,7 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * created, alternating; an engine's two compute lanes on one pipe run ~50% slower in decode than on
  * two (2x R9700 under MES, read from the driver's queue table: slow if and only if lane 0 and lane 1
  * shared a pipe, 119 of 119 requests). Bring-up keeps queues in an order where the newest two share
- * a pipe and the two oldest do not, so last-in first-out paired the lanes. Measured on jarvis with
+ * a pipe and the two oldest do not, so last-in first-out paired the lanes. Measured on a dual-R9700 host with
  * the stock plugins (27B with DFlash2, Gemma 4 31B with MTP, tp 2): the same step times either way,
  * the second lane being nearly idle in decode there. */
 std::mutex                g_spare_mu;
@@ -1906,6 +1906,7 @@ int a_stream_create(RadStream* out, int high_priority) {
             r->prev_chained = false;
             r->plain_inflight = false;
             r->peer_inflight = false;
+            r->ride.handle = 0;
             *reinterpret_cast<volatile uint64_t*>(r->chain_ctr) = 0;
             _mm_sfence();
             {
@@ -2003,6 +2004,10 @@ void a_stream_destroy(RadStream rs) {
      * stops naming it at once, as a destroyed queue's would. */
     if (s->ord < kMaxDevices && s->fault.load(std::memory_order_acquire) == 0 &&
         s->gates.load(std::memory_order_acquire) == 0) {
+        {
+            std::lock_guard<Stream> qlk(*s);
+            s->ride.handle = 0;
+        }
         g_queue_by_id[s->id % kMaxQueues].store(nullptr, std::memory_order_release);
         std::lock_guard<std::mutex> lk(g_spare_mu);
         g_spare[s->ord][s->high ? 1 : 0].push_back(s);
@@ -2270,7 +2275,11 @@ int a_event_record(RadEvent re, RadStream rs) {
     if (!g) { device_set_error("rad_event_record: no signal could be made"); return RAD_E_DEVICE; }
     uint64_t idx = 0;
     const int rc = barrier(s, hsa_signal_t{0}, g->h, HSA_FENCE_SCOPE_NONE, rel, &idx);
-    if (rc < 0) return rc;               /* the queue faulted; the signal stays armed and unused */
+    if (rc < 0) {
+        hsa_signal_silent_store_relaxed(g->h, 0);
+        sig_retire(g);
+        return rc;
+    }
     record_adopt(e, g);
     return RAD_OK;
 }
@@ -2714,6 +2723,10 @@ int a_tape_play(RadTape rt, int from, int to) {
             PlayStamp* sp = stamp.take(ps);
             rc = run.put(r, &idx, g ? g->h : hsa_signal_t{0}, rel, sp);
             if (rc < 0) {
+                if (g) {
+                    hsa_signal_silent_store_relaxed(g->h, 0);
+                    sig_retire(g);
+                }
                 if (sp) stamp.drop();
                 break;
             }
@@ -4258,8 +4271,15 @@ hsa_amd_memory_pool_t* host_coarse_pool() {
             auto* out = static_cast<std::pair<hsa_amd_memory_pool_t*, bool*>*>(data);
             if (!*out->second &&
                 allocatable_global_pool(p, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED)) {
-                *out->first = p;
-                *out->second = true;
+                /* A pool the runtime lists but cannot map virtual memory from (ROCm on an MI100)
+                 * would fail the first park: keep looking, and leave host-backed parking off. */
+                hsa_amd_vmem_alloc_handle_t h{};
+                if (hsa_amd_vmem_handle_create(p, (size_t)RAD_ALIGN_POOL, MEMORY_TYPE_NONE, 0, &h) ==
+                        HSA_STATUS_SUCCESS) {
+                    (void)hsa_amd_vmem_handle_release(h);
+                    *out->first = p;
+                    *out->second = true;
+                }
             }
             return HSA_STATUS_SUCCESS;
         };
@@ -4972,8 +4992,10 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.vmem_commit_units = a_vmem_commit_units;
         g_aql.vmem_decommit = a_vmem_decommit;
         g_aql.vmem_protect = a_vmem_protect;
-        g_aql.vmem_commit_host = a_vmem_commit_host;
-        g_aql.vmem_swap = a_vmem_swap;
+        if (host_coarse_pool()) {
+            g_aql.vmem_commit_host = a_vmem_commit_host;
+            g_aql.vmem_swap = a_vmem_swap;
+        }
         g_aql.tape_begin = a_tape_begin;
         g_aql.tape_mark = a_tape_mark;
         g_aql.tape_pause = a_tape_pause;

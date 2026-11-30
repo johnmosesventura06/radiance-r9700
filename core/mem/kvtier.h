@@ -320,6 +320,9 @@ public:
      * served); a release by label means all of them. */
     void find_sessions(const std::string& label, uint64_t id,
                        std::vector<SessionChain>* out) const;
+    /* Calls `f` with every row's id and chain under the tiers' lock, copying nothing
+     * (PrefixCache::sweep_dead). `f` must not call back into the tiers. */
+    void for_each_session(const std::function<void(uint64_t, const std::vector<BlockHash>&)>& f) const;
     /* How many blocks at the start of `chain` another stored session walks too: the longest
      * common prefix with any row at the same root whose id is not in `except`. Those blocks
      * belong to the other conversation as much as to this one. */
@@ -378,10 +381,14 @@ private:
         int32_t  host_slot = -1;
         bool     pending = false;
         bool     doomed  = false;   /* forget() arrived while pending */
+        bool     reborn  = false;   /* note_used() arrived while pending && doomed */
         bool     queued  = false;   /* in wb_q_: waiting for a copy */
         bool     clean_q = false;   /* in clean_q_: a drop the cache has not been asked about */
         bool     listed  = false;   /* on host_lru_; `it` is valid */
         std::vector<int32_t> blocks;
+        std::vector<int32_t> reborn_blocks;
+        uint64_t reborn_ns = 0;
+        int64_t  reborn_depth = 0;
         /* ---- the linear half ----
          * Snapshot store slot and token position, for the session view. `ck_slot` is -1 for most
          * records: one block in (interval / block_size) is a checkpoint position. */

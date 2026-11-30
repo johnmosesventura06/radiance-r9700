@@ -25,7 +25,8 @@ extern "C" int rad_ct8_post_launch(int32_t*, int32_t*, int, int, void* const*, r
     return -1;
 }
 extern "C" int rad_ct8_merge_launch(rad::Ct8Ctl*, const uint32_t*, const uint16_t*, uint16_t*, int,
-                                   int, rad::Ct8Stats*, const rad::Ct8Box*, float*, void*) {
+                                   int, rad::Ct8Stats*, const rad::Ct8Box*, float*,
+                                   unsigned long long, int, void*) {
     return -1;
 }
 #endif

@@ -936,11 +936,37 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
     if (!get_bool(b, "ignore_eos", &r->ignore_eos, err)) return RAD_E_INVAL;
 
     /* The control vector (core/cvec.h), per request: absent or null takes the deployment's
-     * default. */
+     * default. With slots, a string names one slot or a 1..2-element array stacks up to two slots
+     * in order (e.g. projective refusal ablation followed by additive style steering). */
     if (const auto it = b.find("control_vector"); it != b.end() && !it->is_null()) {
-        bool on = false;
-        if (!get_bool(b, "control_vector", &on, err)) return RAD_E_INVAL;
-        r->control_vector = on ? 1 : 0;
+        if (lim.control_vector_names && it->is_string()) {
+            r->control_vector_name = it->get<std::string>();
+            if (r->control_vector_name.empty()) {
+                *err = err_bad("control_vector", "an empty name; send true, false or a name");
+                return RAD_E_INVAL;
+            }
+            r->control_vector = 1;
+        } else if (lim.control_vector_names && it->is_array()) {
+            if (it->empty() || it->size() > 2) {
+                *err = err_bad("control_vector",
+                               "expected 1 or 2 slot names, got " + std::to_string(it->size()));
+                return RAD_E_INVAL;
+            }
+            for (size_t i = 0; i < it->size(); ++i) {
+                if (!(*it)[i].is_string() || (*it)[i].get<std::string>().empty()) {
+                    *err = err_bad("control_vector",
+                                   "each entry must be a non-empty slot name");
+                    return RAD_E_INVAL;
+                }
+            }
+            r->control_vector_name = (*it)[0].get<std::string>();
+            if (it->size() == 2) r->control_vector_name2 = (*it)[1].get<std::string>();
+            r->control_vector = 1;
+        } else {
+            bool on = false;
+            if (!get_bool(b, "control_vector", &on, err)) return RAD_E_INVAL;
+            r->control_vector = on ? 1 : 0;
+        }
     }
 
     /* stop: a string or an array of strings. Bounded in count and length because every stop
@@ -2095,6 +2121,26 @@ static int parse_logprobs(const json& b, const OaiLimits& lim, Endpoint ep, OaiR
     return RAD_OK;
 }
 
+/* The history is tokenised again rather than the generation prompt alone: what has to hold is
+ * that the history's own tokens are the prompt's first ones, which a match at the end does not
+ * show where a merge reaches across the boundary. The tokenizer's segment cache has just seen the
+ * same text, so the second pass costs little. */
+int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
+                         const std::string& generation_prompt, const std::vector<int32_t>& tokens,
+                         int64_t lead) {
+    if (generation_prompt.empty() || generation_prompt.size() >= rendered.size() ||
+        !rendered.ends_with(generation_prompt) || lead < 0 || lead > (int64_t)tokens.size())
+        return 0;
+    const std::vector<int32_t> h = tok.encode(
+        rendered.substr(0, rendered.size() - generation_prompt.size()), false,
+        /*parse_special=*/true);
+    const int64_t end = lead + (int64_t)h.size();
+    if (h.empty() || end >= (int64_t)tokens.size() ||
+        !std::equal(h.begin(), h.end(), tokens.begin() + lead))
+        return 0;
+    return end;
+}
+
 int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
                        OaiRequest* out, ApiError* err) {
     json b;
@@ -2473,10 +2519,12 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * template writes when add_bos is set (ChatTemplate, as llama.cpp's chat does, which leaves it
      * to the tokenizer), and some templates never write one, so it is added here unless the
      * prompt already starts with it. A media run's placeholders shift by one with it. */
+    int64_t lead = 0;
     {
         const ITokenizer::VocabInfo vi = d.tok->vocab_info();
         if (vi.add_bos && vi.bos >= 0 && (p.tokens.empty() || p.tokens.front() != vi.bos)) {
             p.tokens.insert(p.tokens.begin(), vi.bos);
+            lead = 1;
             if (p.media) {
                 for (auto& pl : p.media->items) pl.tok += 1;
                 p.media->layout();
@@ -2487,6 +2535,16 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         *err = err_bad("messages", "the rendered prompt tokenised to nothing");
         return RAD_E_INVAL;
     }
+    /* The next turn of this conversation renders the same history and replaces the generation
+     * prompt with the reply, so the two prompts part where the history ends; a template that puts
+     * a block before the assistant prefix (a reasoning effort, which may change every turn) moves
+     * that point further from the prompt's end. The scheduler snapshots the linear state there
+     * (Request::history_end). A media prompt's tokens are not its text's, so it is left out. */
+    if (media.empty() && opt.add_generation_prompt) {
+        p.history_end = chat_history_end(*d.tok, rendered, render.generation_prompt, p.tokens, lead);
+        RAD_DEBUG("chat: generation prompt of %zu bytes; the history ends at token %lld of %zu",
+                  render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
+    }
     RAD_TRY(clamp_max_tokens(p.tokens.size(), lim, "messages", out, err));
     out->prompts.push_back(std::move(p));
     return RAD_OK;
@@ -2494,11 +2552,13 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
 
 /* ================================================================== completions */
 
-int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError* err) {
+int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError* err,
+                     bool control_vector_names) {
     OaiLimits lim;
     lim.max_n = INT_MAX;
     lim.max_stops = INT64_MAX;
     lim.max_stop_bytes = INT64_MAX;
+    lim.control_vector_names = control_vector_names;
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
     RAD_TRY(vet_keys(b, ep, err, native));
@@ -2747,7 +2807,7 @@ int check_embedding_template(const IEmbedder* embed, bool overridden, std::strin
     if (overridden && embed &&
         (nemotron35_retrieval_meta(embed->metadata()) || is_reranker(embed))) {
         if (why)
-            *why = "Nemotron 3.5 uses its reference retrieval formatter; "
+            *why = "This model uses its reference retrieval formatter; "
                    "--override-chat-template is not supported for this model. "
                    "Use a system prefix or prompt_name.";
         return RAD_E_UNSUPPORTED;
@@ -2995,8 +3055,14 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
     return finish_inputs();
 }
 
+static bool qwen3_rerank_meta(const RadModelMeta* meta) {
+    return meta && meta->arch_id && !std::strcmp(meta->arch_id, "qwen3") &&
+           !std::strcmp(rad_meta_gets(meta, "retrieval.type", ""), "rerank");
+}
+
 bool is_reranker(const IEmbedder* embed) {
-    return embed && nemotron35_rerank_meta(embed->metadata());
+    return embed && (nemotron35_rerank_meta(embed->metadata()) ||
+                     qwen3_rerank_meta(embed->metadata()));
 }
 
 int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
@@ -3007,9 +3073,11 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
     }
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
+    const bool qwen3 = qwen3_rerank_meta(d.embed->metadata());
     for (auto it = b.begin(); it != b.end(); ++it)
         if (it.key() != "model" && it.key() != "query" && it.key() != "documents" &&
-            it.key() != "top_n" && it.key() != "return_documents" && it.key() != "use_activation") {
+            it.key() != "top_n" && it.key() != "return_documents" && it.key() != "use_activation" &&
+            !(qwen3 && it.key() == "instruction")) {
             *err = err_unsupported(it.key(), "this reranker serves query, documents and top_n "
                                              "without truncation, instructions or activation");
             return RAD_E_UNSUPPORTED;
@@ -3021,7 +3089,7 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
         !get_bool(b, "use_activation", &activation, err))
         return RAD_E_INVAL;
     if (activation) {
-        *err = err_unsupported("use_activation", "this model returns raw relevance logits");
+        *err = err_unsupported("use_activation", "this model returns its native relevance score");
         return RAD_E_UNSUPPORTED;
     }
     if (out->top_n < 0) {
@@ -3037,9 +3105,12 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
         *err = err_bad("documents", "expected a nonempty array of strings or content objects");
         return RAD_E_INVAL;
     }
-    int64_t cap = lim.max_ctx > 0 ? std::min<int64_t>(lim.max_ctx, 32768) : 32768;
+    const int64_t model_cap = qwen3 ? d.embed->metadata()->n_ctx_train : 32768;
+    int64_t cap = lim.max_ctx > 0 ? std::min<int64_t>(lim.max_ctx, model_cap) : model_cap;
     if (d.embed->max_input() > 0)
         cap = std::min(cap, d.embed->max_input());
+    std::string instruction = "Given a web search query, retrieve relevant passages that answer the query";
+    if (qwen3 && !get_str(b, "instruction", &instruction, err)) return RAD_E_INVAL;
     for (const auto& doc : b["documents"]) {
         json content, echo;
         if (doc.is_string()) {
@@ -3056,7 +3127,24 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
         }
         const json messages = json::array({{{"role", "query"}, {"content", b["query"]}},
                                            {{"role", "document"}, {"content", content}}});
-        RAD_TRY(nemotron35_embedding_input(messages, d, lim, 0, "documents", out, err, true));
+        if (qwen3) {
+            if (!doc.is_string()) {
+                *err = err_bad("documents", "Qwen3 reranking requires text strings");
+                return RAD_E_INVAL;
+            }
+            if (!d.tok) return RAD_E_INVAL;
+            PromptInput p;
+            p.text = "<|im_start|>system\nJudge whether the Document meets the requirements based on "
+                     "the Query and the Instruct provided. Note that the answer can only be \"yes\" "
+                     "or \"no\".<|im_end|>\n<|im_start|>user\n<Instruct>: " + instruction +
+                     "\n<Query>: " + b["query"].get<std::string>() + "\n<Document>: " +
+                     doc.get<std::string>() +
+                     "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            p.tokens = d.tok->encode(p.text, false, /*parse_special=*/true);
+            out->prompts.push_back(std::move(p));
+        } else {
+            RAD_TRY(nemotron35_embedding_input(messages, d, lim, 0, "documents", out, err, true));
+        }
         const int64_t n = (int64_t)out->prompts.back().tokens.size();
         if (n <= 0 || n > cap) {
             *err = err_bad("documents",
@@ -3124,6 +3212,7 @@ json timings_json(const TimingsOut& t) {
     o["prompt_per_second"]      = rate(t.prompt_n, t.prompt_ms);
     o["predicted_n"]            = t.predicted_n;
     o["predicted_ms"]           = t.predicted_ms;
+    o["preempted_ms"]           = t.preempted_ms;
     o["predicted_per_token_ms"] = per(t.decode_n, t.predicted_ms);
     o["predicted_per_second"]   = rate(t.decode_n, t.predicted_ms);
     o["ttft_ms"]                = t.ttft_ms >= 0.0 ? json(t.ttft_ms) : json(nullptr);
@@ -3720,12 +3809,14 @@ int anthropic_image(const json& block, const std::string& at, json* out, ApiErro
  *
  * The last row is not Anthropic's: the chat path's history penalties and min-p, under the chat
  * path's names, ranges and meaning, for clients that speak only this format to a model whose
- * card asks for them (Qwen's presence_penalty). */
+ * card asks for them (Qwen's presence_penalty), and the chat path's scheduling `priority`, so a
+ * client on this format can rank its requests as one on the chat path does. */
 const char* kAnthropicFields[] = {
     "model", "messages", "system", "max_tokens", "temperature", "top_p", "top_k", "stream",
     "stop_sequences", "tools", "tool_choice", "thinking", "metadata", "output_config",
     "output_format", "context_management", "thread",
     "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "repeat_last_n",
+    "priority",
 };
 
 /* Accepted and not acted on: none of them can change the answer here. Capacity and placement
@@ -4259,11 +4350,11 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
         if (one) o["parallel_tool_calls"] = false;
     }
 
-    /* `model` included, since the reply names it back as Anthropic's does. The penalties and
-     * min-p are the chat path's own fields, checked there. */
+    /* `model` included, since the reply names it back as Anthropic's does. The penalties,
+     * min-p and priority are the chat path's own fields, checked there. */
     for (const char* k : { "model", "max_tokens", "temperature", "top_p", "top_k", "stream",
                            "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty",
-                           "repeat_last_n" })
+                           "repeat_last_n", "priority" })
         if (b.contains(k)) o[k] = b.at(k);
     if (b.contains("stop_sequences")) o["stop"] = b.at("stop_sequences");
 

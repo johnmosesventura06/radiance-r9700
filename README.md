@@ -1,22 +1,34 @@
 # radiance-r9700
 
 A fork of [radiance](https://codeberg.org/StillDeadcode/radiance) (an inference server for AMD GPUs,
-by Deadcode, Apache-2.0) tuned for one machine: two AMD Radeon AI PRO R9700 cards (RDNA4, `gfx1201`,
+by Deadcode, Apache-2.0), based on upstream 2.4.1, tuned for one machine: two AMD Radeon AI PRO R9700 cards (RDNA4, `gfx1201`,
 32 GB each) serving one model at a time with tensor parallelism over both (TP 2). One build serves
 three "lanes", picked by a config file:
 
 | Lane | Model | Container | Decode (real text) | Prefill |
 |---|---|---|---|---|
-| `deepseek-v41-iq2` | DeepSeek-V4.1-Flash, every routed expert IQ2_XXS, DSpark block drafter | 275 GB, converted here | 49.5-51 tok/s | ~2,000 tok/s at a 24K prompt, ~1,300 tok/s at 324K |
-| `flashnext-iqr` | Qwen3.8-Flash-Next, IQR-V4 (4-bit experts, int8 trunk), MTP, vision | 113 GiB, upstream's | 300-309 tok/s | ~6,500 tok/s at 3K |
-| `heretic-q8` | Qwen3.8-Flash-Next-heretic-2, every routed expert int8, MTP, vision | 169 GiB, converted here | 126-133 tok/s | ~1,300 tok/s at 3K |
+| `deepseek-v41-iq2` | DeepSeek-V4.1-Flash, every routed expert IQ2_XXS, DSpark block drafter | 275 GB, converted here | 54.7-55.0 tok/s (49 after a 32K-token tool-calling session) | ~2,200 tok/s at a 24K prompt, ~1,900 tok/s at 48K |
+| `flashnext-iqr` | Qwen3.8-Flash-Next, IQR-V4 (4-bit experts, int8 trunk), MTP, vision | 113 GiB, upstream's | 311-320 tok/s | ~7,600 tok/s at 3K |
+| `heretic-q8` | Qwen3.8-Flash-Next-heretic-2, every routed expert int8, MTP, vision | 169 GiB, converted here | 130-137 tok/s | ~1,300 tok/s at 3K |
 
 All three run with a 512K-token context. "Real text" is `scripts/bench/realtext.py`: three chat
 requests of ~600 new tokens each, thinking off, greedy, client-side timing over the streamed tokens.
 Prefill numbers are prompt tokens divided by time to first token (`scripts/bench/bench-3k.py` at 3K).
+The DeepSeek lane's second decode figure is the same kind of measurement taken right after a 32K-token
+session with a tool call, which is how the lane is used.
 
 Everything upstream radiance does still works; its README is kept as
 [`README.upstream.md`](README.upstream.md). This page only covers what this fork adds.
+
+## Radiance 2.4.1
+
+The fork now sits on upstream 2.4.1 (it was on 2.3.0); the changes below were ported unchanged. The
+prefill gains of this move come from upstream's 2.4 work, not from the fork: Flash-Next at 3K
+6,546 -> ~7,640 tok/s, DeepSeek at a 23.6K prompt 2,023 -> 2,215 tok/s and at 48K 1,841 -> 1,928.
+Flash-Next and DeepSeek give greedy output identical to the 2.3.0-based build. The int8 lane with the
+CPU tail is identical from boot to boot on 2.4.1 but not to the 2.3.0 build. A KV journal written by an
+earlier build starts over, since its fingerprint names the binary. The numbers in the sections below
+were measured on the 2.3.0-based build unless they say otherwise.
 
 ## The machine
 
@@ -103,12 +115,12 @@ host-memory pool the cards read in place over PCIe, and the model file on NVMe.
 - **int8 CPU tail** (`RADIANCE_CPU_TAIL=1`). At decode, the routed experts the step would read from the
   host pool over PCIe are computed on the CPU (AVX-512 VNNI) while the cards compute the rest; a merge
   after the down projection copies the CPU rows in. A watchdog bounds the wait and the card recomputes
-  any late job. Real-text decode 104-111 -> 121-128 on Radiance 2.1, 126-133 on this build.
+  any late job. Real-text decode 104-111 -> 121-128 on Radiance 2.1, 126-133 on 2.3.0, 130-137 on 2.4.1.
 
 ### Qwen3.8-Flash-Next IQR-V4
 
-- Upstream's container on this build: 300.8 -> 307.8-308.8 real text, 6,546 tok/s prefill at 3K, MTP
-  and vision unchanged.
+- Upstream's container on this build: 300.8 -> 307.8-308.8 real text and 6,546 tok/s prefill at 3K on
+  2.3.0; 311-320 and ~7,640 on 2.4.1. MTP and vision unchanged.
 
 ### All lanes
 

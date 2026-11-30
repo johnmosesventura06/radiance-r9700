@@ -21,7 +21,7 @@
 
 namespace {
 
-constexpr int HD = 128, BS = 16, DR = 16, E = 1024;
+constexpr int HD = 128, BS = 16, E = 1024;
 
 std::mt19937 rng(91);
 float nrm() { static std::normal_distribution<float> d(0.f, 1.f); return d(rng); }
@@ -59,6 +59,9 @@ struct Case {
     int wgps = 0;
     int want_splits = -1; /* decode split count the card must report; -1 skips the check */
     bool scratch = false;
+    int dr = 16;          /* d_rel: 16 takes the kernels' WMMA bias, other widths the scalar one */
+    int want_splits_halo = -2;  /* libhalo's count where its split rule differs; -2: want_splits */
+    int q_bound = 0;      /* frozen band ceiling for ragged Q, if different from live */
 };
 
 /* Every operand of one case on the host: the same values feed both plugins. */
@@ -111,6 +114,7 @@ Data make(const Case& c) {
 
     d.q.resize((size_t)d.rows * d.nh * HD);
     for (auto& v : d.q) v = rad_f32_to_bf16(nrm());
+    const int DR = c.dr;
     d.rstride = d.nh * DR + c.rpitch;
     d.r.assign((size_t)d.rows * d.rstride, rad_f32_to_bf16(9.0f));   /* the pitch's extra columns */
     for (int t = 0; t < d.rows; ++t)
@@ -166,6 +170,7 @@ int launch(const Case& c, const Data& d, const Bufs& b, int (*fn)(const RadArgs*
     t[2] = tensor(b.bt, RAD_I32, {d.n_seq, d.maxb});
     t[3] = tensor(b.su, RAD_I32, {d.n_seq});
     if (c.cu) t[6] = tensor(b.cu, RAD_I32, {d.n_seq + 1});
+    const int DR = c.dr;
     t[7] = c.rpitch ? tensor(b.r, RAD_BF16, {d.rows, d.nh, DR}, {d.rstride, DR, 1})
                     : tensor(b.r, RAD_BF16, {d.rows, d.nh, DR});
     t[8] = tensor(b.rp, RAD_BF16, {DR, E});
@@ -174,7 +179,7 @@ int launch(const Case& c, const Data& d, const Bufs& b, int (*fn)(const RadArgs*
 
     Params P;
     const int qmax = *std::max_element(c.qlen.begin(), c.qlen.end());
-    P.i("q_len", c.cu ? qmax : c.qlen[0]);
+    P.i("q_len", c.q_bound ? c.q_bound : c.cu ? qmax : c.qlen[0]);
     P.i("head_dim", HD); P.i("gqa", c.gqa); P.i("block_size", BS); P.i("causal", 1);
     P.i("window", c.window); P.s("q_dtype", "bf16"); P.s("kv_dtype", c.i8 ? "i8" : "bf16");
     P.i("n_head", d.nh); P.i("max_seqs", d.n_seq); P.i("d_rel", DR); P.i("extent", E);
@@ -219,14 +224,35 @@ double rel_l2(const std::vector<uint16_t>& ref, const std::vector<uint16_t>& got
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 3) { std::fprintf(stderr, "usage: %s libr4d.so libref.so\n", argv[0]); return 2; }
+    if (argc < 3) {
+        std::fprintf(stderr, "usage: %s libr4d.so libref.so [prefix [--no-packed]]\n", argv[0]);
+        return 2;
+    }
+    /* The scratch hook's and split counter's prefix: `halo` for libhalo. --no-packed names a
+     * library whose verify takes the decode kernel (a port without the packed WMMA verify): the
+     * packed-verify cases still run against libref, but their split counts are the packed
+     * kernel's and are not checked. */
+    const std::string pfx = argc > 3 ? argv[3] : "r4d";
+    const bool no_packed = argc > 4 && std::strcmp(argv[4], "--no-packed") == 0;
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 1) { std::printf("no card visible: skipped\n"); return 77; }
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
+        if (std::strstr(argv[1], "libhalo") && !std::strstr(prop.gcnArchName, "gfx1151")) {
+            std::printf("card %s is not gfx1151: skipped\n", prop.gcnArchName); return 77;
+        }
+        if (std::strstr(argv[1], "libr4d") && std::strncmp(prop.gcnArchName, "gfx12", 5) != 0) {
+            std::printf("card %s is not gfx12: skipped\n", prop.gcnArchName); return 77;
+        }
+    }
 
     void* hr4d = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     void* href = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
     if (!hr4d || !href) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
 
+    /* Variants 2 and 3 of the compact band take more splits than the pinned 8. */
+    const char* ve = std::getenv("RADIANCE_REL_VARIANT");
+    const int adaptive_splits = ve && std::atoi(ve) >= 2 ? -1 : 8;
     const std::vector<Case> cases = {
         { "decode 1500 keys, gqa 3, full (extent 1024)", { 1 }, { 1500 }, 1, 3, 0, E },
         { "decode 1500 keys, gqa 3, window 1024", { 1 }, { 1500 }, 1, 3, 1024, E },
@@ -236,6 +262,13 @@ int main(int argc, char** argv) {
         { "ragged prefill 1500, 1000, 500 rows (2000 keys), gqa 2, full", { 1500, 1000, 500 }, { 2000, 1100, 700 }, 1, 2, 0, E },
         { "ragged prefill 1500, 1000, 500 rows (2000 keys), gqa 2, window 1024", { 1500, 1000, 500 }, { 2000, 1100, 700 }, 1, 2, 1024, E },
         { "int8 cache, gqa 3, full", { 2, 1 }, { 900, 500 }, 1, 3, 0, E, true },
+        /* Prefill (the WMMA kernel where a library has one) at the int8 cache, and at widths of
+         * r that take the scalar bias rather than the d_rel 16 WMMA one. */
+        { "ragged prefill 700, 300 rows, int8 cache, gqa 3, full", { 700, 300 }, { 900, 400 }, 1, 3, 0, E, true },
+        { "ragged prefill 1500, 1000, 500 rows, d_rel 32, gqa 2, full", { 1500, 1000, 500 }, { 2000, 1100, 700 },
+          1, 2, 0, E, false, true, 0, 0, 0, 0, 0, -1, false, 32 },
+        { "ragged prefill 600, 300 rows, d_rel 8, int8 cache, gqa 3, window 1024", { 600, 300 }, { 900, 500 },
+          1, 3, 1024, E, true, true, 0, 0, 0, 0, 0, -1, false, 8 },
         { "r as a column slice of a wider row, gqa 3", { 3 }, { 700 }, 1, 3, 0, E, false, true, 5 },
         { "sink far above the scores, gqa 2", { 1, 1 }, { 300, 40 }, 1, 2, 0, E, false, true, 0, 1 },
         /* The model bound is 262144. The split must follow the live bound, and a 10000-key
@@ -252,11 +285,46 @@ int main(int argc, char** argv) {
          * are rows * kv heads * gqa slots, which bounds the splits (21 here), and the last keys
          * carry the bias. */
         { "packed verify 8 rows, 10000 keys, 8 kv heads, gqa 3, split", { 8 }, { 10000 }, 8, 3, 0, E,
-          false, true, 0, 0, 10000, 262144, 32, 21, true },
+          false, true, 0, 0, 10000, 262144, 32, 21, true, 16, 39 },
         { "packed verify int8, 4 and 7 rows, window 1024, split", { 4, 7 }, { 3000, 2500 }, 2, 3,
           1024, E, true, true, 0, 0, 3000, 262144, 32, 4, true },
         { "packed verify 5 rows, gqa 8 (three waves), split", { 5 }, { 4000 }, 1, 8, 0, E,
           false, true, 0, 0, 4000, 262144, 32, 15, true },
+        /* Over 64 columns: the packed verify's largest block where a library sizes it to them. */
+        { "packed verify 12 rows, gqa 8 (96 columns), split", { 12 }, { 3000 }, 1, 8, 0, E,
+          true, true, 0, 0, 3000, 262144, 32, -1, true },
+        /* Use a decode context bucket with unequal live spans to exercise the four-way merge. */
+        { "packed long verify, 8 x 8 rows, i8", std::vector<int>(8, 8),
+          { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
+          true, true, 0, 0, 45000, 262144, 32, 4, true },
+        { "long adaptive verify, 1 to 3 rows, i8", { 1, 2, 3, 3, 1, 2, 2, 3 },
+          { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
+          true, true, 0, 0, 45000, 262144, 32, adaptive_splits, true, 16, -1, 8 },
+        /* The compact band at realistic lengths (a span over 8192, 8 sequences x 8 KV heads, gqa 3),
+         * for every RADIANCE_REL_VARIANT: contexts well past the bias extent, one- and two-wave
+         * rows, a ragged tail and a context ending inside a tile. Run once a variant; the split count
+         * is not pinned because variants 2 and 3 change it. */
+        { "compact band, 8 x Q2 over 12000-14000 keys, i8", std::vector<int>(8, 2),
+          { 12000, 12500, 13000, 13500, 14000, 12100, 12700, 13300 }, 8, 3, 0, E,
+          true, true, 0, 0, 14000, 262144, 32, -1, true, 16, -1, 8 },
+        { "compact band, ragged Q1..Q8 over 9000-16400 keys, i8", { 1, 2, 3, 4, 5, 6, 7, 8 },
+          { 9000, 11111, 16400, 10001, 15999, 12345, 9999, 14321 }, 8, 3, 0, E,
+          true, true, 0, 0, 16400, 262144, 32, -1, true, 16, -1, 8 },
+        /* One and two sequences over long spans: the rows RADIANCE_REL_COMPACT_MIN=1 moves onto the compact
+         * band (and, with RADIANCE_REL_VARIANT, onto the direct kernel). Unset, they take the paths they always
+         * did; Q2 and Q3 stay on the decode kernel either way. */
+        { "one conversation, Q8 over 60000 keys, i8", { 8 }, { 60000 }, 8, 3, 0, E,
+          true, true, 0, 0, 60000, 262144, 32, -1, true, 16, -1, 8 },
+        { "one conversation, Q5 over 95003 keys, i8", { 5 }, { 95003 }, 8, 3, 0, E,
+          true, true, 0, 0, 95003, 262144, 32, -1, true, 16, -1, 8 },
+        { "one conversation, Q2 over 30000 keys, i8", { 2 }, { 30000 }, 8, 3, 0, E,
+          true, true, 0, 0, 30000, 262144, 32, -1, true, 16, -1, 8 },
+        { "one conversation, Q3 over 47111 keys, i8", { 3 }, { 47111 }, 8, 3, 0, E,
+          true, true, 0, 0, 47111, 262144, 32, -1, true, 16, -1, 8 },
+        { "one conversation, Q8 over 40001 keys, i8, even rows", { 8 }, { 40001 }, 8, 3, 0, E,
+          true, false, 0, 0, 40001, 262144, 32, -1, true },
+        { "two conversations, Q3 and Q8 over 50000 and 20011 keys, i8", { 3, 8 }, { 50000, 20011 }, 8, 3, 0, E,
+          true, true, 0, 0, 50000, 262144, 32, -1, true, 16, -1, 8 },
     };
 
     int fails = 0;
@@ -286,7 +354,7 @@ int main(int argc, char** argv) {
         void* scratch = nullptr;
         int64_t scratch_bytes = 0;
         if (c.scratch) {
-            auto scratch_fn = reinterpret_cast<int64_t (*)(const RadArgs*)>(dlsym(hr4d, "r4d_rad_attn_rel_scratch"));
+            auto scratch_fn = reinterpret_cast<int64_t (*)(const RadArgs*)>(dlsym(hr4d, (pfx + "_rad_attn_rel_scratch").c_str()));
             if (!scratch_fn) { std::printf("  %-64s no scratch hook\n", c.name); ++fails; continue; }
             scratch_bytes = scratch_fn(nullptr);
             hipcheck(hipMalloc(&scratch, (size_t)scratch_bytes), "scratch");
@@ -299,10 +367,14 @@ int main(int argc, char** argv) {
         hipcheck(hipDeviceSynchronize(), "sync");
         int splits = -1;
         bool splits_ok = true;
-        if (c.want_splits >= 0) {
-            auto last = reinterpret_cast<int (*)()>(dlsym(hr4d, "r4d_attn_rel_last_splits"));
+        const bool packed_case = std::strncmp(c.name, "packed", 6) == 0;
+        /* libhalo's packed verify runs smaller blocks and so more splits (halo_attn_rel.hip,
+         * rel_verify_splits): where its count differs the case names it. */
+        const int want = (pfx == "halo" && c.want_splits_halo != -2) ? c.want_splits_halo : c.want_splits;
+        if (want >= 0 && !(no_packed && packed_case)) {
+            auto last = reinterpret_cast<int (*)()>(dlsym(hr4d, (pfx + "_attn_rel_last_splits").c_str()));
             splits = last ? last() : -1;
-            splits_ok = splits == c.want_splits;
+            splits_ok = splits == want;
         }
         if (scratch) (void)hipFree(scratch);
         const double e = rel_l2(ref_out, dout.get());

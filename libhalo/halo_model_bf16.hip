@@ -29,6 +29,7 @@
 #include "halo_emit.h"
 #include "halo_common.h"
 #include "rad_yarn.h"
+#include "../libr4d/r4d_softmax2.h"
 #include "halo_fp8_wmma.h"
 #include "halo_chain.h"
 
@@ -1772,6 +1773,10 @@ extern "C" int halo_rad_scatter_rows_bf16(const RadArgs* a, RadStream stream) {
                                 stream) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
+extern "C" int halo_rad_softmax2(const RadArgs* a, RadStream stream) {
+    return launch_softmax2_f32(a, stream);
+}
+
 /* ------------------------------------------------------------------ cast (bf16 -> bf16) */
 /* A strided row copy, which is what `cast` reduces to when both ends are the same dtype. A
  * drafter conditioned on the trunk's intermediate hidden states must copy rows out of the residual
@@ -2232,10 +2237,16 @@ extern "C" int halo_rad_rope(const RadArgs* a, RadStream s) {
     const RadTensor* qkv = halo_opt(a, RP_QKV);
     const RadTensor* pos = halo_opt(a, RP_POS);
     if (!qkv || !pos) return HALO_NO(RAD_E_INVAL);
+    // ERNIE-5.5's rotated tail (rotary_offset) and inverse rotation: only 0 and 0 are here.
+    if (halo_geti_or(a, "rotary_offset", 0) != 0 || halo_geti_or(a, "inverse", 0) != 0)
+        return HALO_NO(RAD_E_UNSUPPORTED);
     if (qkv->dtype == RAD_F32) return halo_rad_encoder_rope(a, s);
     HALO_NEED(dt_bf16(qkv));
     HALO_NEED(dt_i32(pos));
-    if (!halo_contig(pos)) return HALO_NO(RAD_E_STRIDE);
+    /* A component list is read at its own pitch: a [C, M] view of a [C, P] buffer (a tower's
+     * per-pass rope positions) is row-contiguous with a leading stride wider than M. */
+    if (pos->rank == 2 ? pos->stride[1] != 1 : pos->stride[0] != 1)
+        return HALO_NO(RAD_E_STRIDE);
 
     const long long head_dim  = halo_geti_or(a, "head_dim", 0);
     const long long n_head    = halo_geti_or(a, "n_head", 0);
@@ -2294,7 +2305,7 @@ extern "C" int halo_rad_rope(const RadArgs* a, RadStream s) {
         if (mc != 3 && [&] { int t = 0; for (int c = 0; c < n_sec; ++c) t += sec[c];
                              return t != (int)(rot / 2); }())
             return HALO_NO(RAD_E_SHAPE);
-        plane = (int)pos->shape[1];
+        plane = (int)(pos->stride[0] >= pos->shape[1] ? pos->stride[0] : pos->shape[1]);
     }
 
     const float theta  = (float)halo_getf(a, "theta", 10000.0);

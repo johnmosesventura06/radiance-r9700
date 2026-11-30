@@ -51,7 +51,8 @@ __device__ __forceinline__ void st8(float* p, const float* f) {
     *(float4*)p = make_float4(f[0], f[1], f[2], f[3]);
     *(float4*)(p + 4) = make_float4(f[4], f[5], f[6], f[7]);
 }
-// Four- and two-channel forms of the above, and a chunk of CW (8, 4 or 2) channels through them.
+// Four- and two-channel forms of the above, and the scalar one a group of an odd width needs, and
+// a chunk of CW (8, 4, 2 or 1) channels through them.
 __device__ __forceinline__ void ld4(const uint16_t* p, float* f) {
     const uint2 u = *(const uint2*)p;
     f[0] = bf16w_lo(u.x); f[1] = bf16w_hi(u.x); f[2] = bf16w_lo(u.y); f[3] = bf16w_hi(u.y);
@@ -80,15 +81,21 @@ __device__ __forceinline__ void st2(uint16_t* p, const float* f) {
 __device__ __forceinline__ void st2(float* p, const float* f) {
     *(float2*)p = make_float2(f[0], f[1]);
 }
+__device__ __forceinline__ void ld1(const uint16_t* p, float* f) { f[0] = bf2f(p[0]); }
+__device__ __forceinline__ void ld1(const float* p, float* f) { f[0] = p[0]; }
+__device__ __forceinline__ void st1(uint16_t* p, const float* f) { p[0] = f32_to_bf16(f[0]); }
+__device__ __forceinline__ void st1(float* p, const float* f) { p[0] = f[0]; }
 template <int CW, typename T> __device__ __forceinline__ void ldc(const T* p, float* f) {
     if constexpr (CW == 8) ld8(p, f);
     else if constexpr (CW == 4) ld4(p, f);
-    else ld2(p, f);
+    else if constexpr (CW == 2) ld2(p, f);
+    else ld1(p, f);
 }
 template <int CW, typename T> __device__ __forceinline__ void stc(T* p, const float* f) {
     if constexpr (CW == 8) st8(p, f);
     else if constexpr (CW == 4) st4(p, f);
-    else st2(p, f);
+    else if constexpr (CW == 2) st2(p, f);
+    else st1(p, f);
 }
 // CW per-channel values of an f32 or bf16 vector, its dtype known only at run time.
 template <int CW> __device__ __forceinline__ void ldcw(const void* p, bool f32, int c, float* f) {
@@ -108,6 +115,52 @@ __device__ __forceinline__ bool volume_of(const int* geom, long long rows, int* 
 }
 
 // ---------------------------------------------------------------------------- conv3d_ndhwc
+// H3's RGB stem and pointwise projections use untransposed F32 weights. The geometry
+// lives on the device for both whole-frame and tiled encoding.
+template <bool RGB>
+__global__ __launch_bounds__(kT) void conv3d_plain_kernel(
+    const uint16_t* x, const float* w, const float* bias, const int* geom, const uint16_t* res,
+    uint16_t* y, int cin, int cout, long long ldx, long long ldr, long long ldy, long long cap) {
+    const long long t = geom[0], h = geom[1], width = geom[2];
+    if (t <= 0 || h <= 0 || width <= 0 || t > cap / h / width) return;
+    const long long id = (long long)blockIdx.x * kT + threadIdx.x;
+    const long long row = id / cout;
+    if (row >= t * h * width) return;
+    const int oc = id % cout;
+    float sum = 0;
+    if constexpr (RGB) {
+        if (h < 2 || width < 2) return;
+        const long long plane = h * width;
+        const long long frame = row / plane;
+        const long long iy = (row / width) % h, ix = row % width;
+        for (int dt = 0; dt < 3; ++dt) {
+            const long long z = frame + dt - 2;
+            if (z < 0) continue;
+            for (int dy = 0; dy < 3; ++dy) {
+                long long py = iy + dy - 1;
+                if (py < 0) py = 1;
+                else if (py == h) py = h - 2;
+                for (int dx = 0; dx < 3; ++dx) {
+                    long long px = ix + dx - 1;
+                    if (px < 0) px = 1;
+                    else if (px == width) px = width - 2;
+                    const auto* pixel = x + (z * plane + py * width + px) * ldx;
+                    const auto* tap = w + oc * 81 + dt * 9 + dy * 3 + dx;
+                    for (int c = 0; c < 3; ++c)
+                        sum = fmaf(bf2f(pixel[c]), tap[c * 27], sum);
+                }
+            }
+        }
+    } else {
+        const auto* pixel = x + row * ldx;
+        const auto* weights = w + (long long)oc * cin;
+        for (int c = 0; c < cin; ++c) sum = fmaf(bf2f(pixel[c]), weights[c], sum);
+    }
+    float value = sum + bias[oc];
+    if (res) value = bf2f((uint16_t)bf16x2_rne(value, 0)) + bf2f(res[row * ldr + oc]);
+    y[row * ldy + oc] = (uint16_t)bf16x2_rne(value, 0);
+}
+
 // An implicit GEMM over voxel rows: y[voxel][cout] = sum over (tap, cin) of x[voxel's tap
 // neighbour][cin] * w[cout][tap][cin], the weight stored tap-major (r4d_layout.cpp relayouts
 // PyTorch's [cout][cin][3][3][3] at load), so K = 27 cin runs over taps then channels and a 64-wide
@@ -490,8 +543,8 @@ __device__ __forceinline__ void chan_merge(float& n, float& mean, float& m2, flo
     n = nab;
 }
 
-/* A chunk is CW channels (8, 4 or 2: the widest dividing a group). `tpr` threads a row, each over
- * `cpt` chunks; `tpg` threads a group (its chunks / cpt). */
+/* A chunk is CW channels (8, 4, 2 or, for an odd group, 1: the widest dividing a group). `tpr`
+ * threads a row, each over `cpt` chunks; `tpg` threads a group (its chunks / cpt). */
 template <typename TX, int CW>
 __global__ __launch_bounds__(kT) void gn_part_kernel(const TX* __restrict__ x,
                                                      float* __restrict__ stats, int M, int groups,
@@ -822,6 +875,49 @@ int parse_f32_list(const char* s, float* out, int max) {
 /* ------------------------------------------------------------------ conv3d_ndhwc */
 enum { C3_X = 0, C3_W, C3_B, C3_GEOM, C3_RES, C3_Y };
 
+extern "C" int r4d_rad_conv3d_plain(const RadArgs* a, RadStream stream) {
+    const RadTensor *x = r4d_opt(a, C3_X), *w = r4d_opt(a, C3_W), *b = r4d_opt(a, C3_B);
+    const RadTensor *geom = r4d_opt(a, C3_GEOM), *res = r4d_opt(a, C3_RES), *y = r4d_opt(a, C3_Y);
+    if (!x || !w || !b || !geom || !y) return R4D_NO(RAD_E_INVAL);
+    if (!is_bf16(x) || !is_bf16(y) || !is_f32(w) || !is_f32(b) ||
+        !is_i32(geom) || (res && !is_bf16(res)))
+        return R4D_NO(RAD_E_DTYPE);
+    const long long cin = r4d_geti_or(a, "cin", 0), cout = r4d_geti_or(a, "cout", 0);
+    const long long k = r4d_geti_or(a, "k", 0), kt = r4d_geti_or(a, "kt", 0);
+    const bool rgb = k == 3 && kt == 3 && cin == 3;
+    const int padded = rgb ? 1 : 0;
+    const char* pad = r4d_gets(a, "pad");
+    const char* tpad = r4d_gets(a, "tpad");
+    if ((!rgb && (k != 1 || kt != 1)) || cin <= 0 || cout <= 0 || cin > 16384 || cout > 16384 ||
+        r4d_geti_or(a, "stride", 1) != 1 || r4d_geti_or(a, "stride_t", 1) != 1 ||
+        r4d_geti_or(a, "causal", 0) != padded || r4d_geti_or(a, "reflect", 0) != padded ||
+        (pad && std::strcmp(pad, "same")) || (tpad && std::strcmp(tpad, "zero")) ||
+        r4d_geti_or(a, "tpre", 0) != 0 ||
+        r4d_numel(w) != cout * cin * (rgb ? 27 : 1) ||
+        r4d_numel(b) < cout || r4d_numel(geom) < 3)
+        return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_contig(w) || !r4d_contig(b) || !r4d_contig(geom)) return R4D_NO(RAD_E_STRIDE);
+    long long rx = 0, ry = 0, rr = 0;
+    const long long ldx = r4d_rows_pitch(x, cin, &rx);
+    const long long ldy = r4d_rows_pitch(y, cout, &ry);
+    const long long ldr = res ? r4d_rows_pitch(res, cout, &rr) : 0;
+    if (ldx < 0 || ldy < 0 || ldr < 0) return R4D_NO(RAD_E_STRIDE);
+    long long cap = rx < ry ? rx : ry;
+    if (res && rr < cap) cap = rr;
+    if (cap <= 0 || cap > ((1ll << 31) - kT) / cout) return R4D_NO(RAD_E_SHAPE);
+    const dim3 grid((unsigned)((cap * cout + kT - 1) / kT));
+    const auto* xp = (const uint16_t*)r4d_p(x);
+    const auto* wp = (const float*)r4d_p(w);
+    const auto* bp = (const float*)r4d_p(b);
+    const auto* gp = (const int*)r4d_p(geom);
+    const auto* rp = (const uint16_t*)r4d_p(res);
+    auto* yp = (uint16_t*)r4d_wp(y);
+    if (rgb) return R4D_EMIT(stream, conv3d_plain_kernel<true>, grid, dim3(kT), 0,
+                              xp, wp, bp, gp, rp, yp, (int)cin, (int)cout, ldx, ldr, ldy, cap);
+    return R4D_EMIT(stream, conv3d_plain_kernel<false>, grid, dim3(kT), 0,
+                    xp, wp, bp, gp, rp, yp, (int)cin, (int)cout, ldx, ldr, ldy, cap);
+}
+
 extern "C" int r4d_rad_conv3d_ndhwc(const RadArgs* a, RadStream stream) {
     const RadTensor *x = r4d_opt(a, C3_X), *w = r4d_opt(a, C3_W), *b = r4d_opt(a, C3_B);
     const RadTensor *geom = r4d_opt(a, C3_GEOM), *res = r4d_opt(a, C3_RES), *y = r4d_opt(a, C3_Y);
@@ -920,14 +1016,15 @@ extern "C" int r4d_rad_group_norm(const RadArgs* a, RadStream stream) {
         if (!std::strcmp(act, "silu")) silu = 1;
         else if (std::strcmp(act, "none")) return R4D_NO(RAD_E_INVAL);
     }
-    /* A chunk is CW channels inside one group: 8, 4 or 2, the widest dividing the group (the
-     * FLUX.2 VAE's 128 channels in 32 groups take 4, SDXL's 320 in 32 take 2). A row's chunks are
-     * split over at most 256 threads, each taking `cpt` consecutive chunks of one group, `cpt`
-     * the smallest divisor of the group's chunks that fits the row in the block. */
-    if (groups <= 0 || groups > kT || n <= 0 || n % groups || (n / groups) % 2)
+    /* A chunk is CW channels inside one group: 8, 4, 2 or 1, the widest dividing the group (the
+     * FLUX.2 VAE's 128 channels in 32 groups take 4, SDXL's 320 in 32 take 2, and MOSS-Image's
+     * decoder, 96 channels in 32 groups, an odd group of 3 takes 1). A row's chunks are split
+     * over at most 256 threads, each taking `cpt` consecutive chunks of one group, `cpt` the
+     * smallest divisor of the group's chunks that fits the row in the block. */
+    if (groups <= 0 || groups > kT || n <= 0 || n % groups)
         return R4D_NO(RAD_E_SHAPE);
     const long long cg = n / groups;
-    const int CW = cg % 8 == 0 ? 8 : cg % 4 == 0 ? 4 : 2;
+    const int CW = cg % 8 == 0 ? 8 : cg % 4 == 0 ? 4 : cg % 2 == 0 ? 2 : 1;
     const int cpr = (int)(n / CW), gs8 = (int)(cg / CW);
     int cpt = 1;
     while (cpr / cpt > kT || gs8 % cpt) ++cpt;
@@ -959,11 +1056,13 @@ extern "C" int r4d_rad_group_norm(const RadArgs* a, RadStream stream) {
     if (is_f32(x)) {
         if (CW == 8)      GN_P(float, 8);
         else if (CW == 4) GN_P(float, 4);
-        else              GN_P(float, 2);
+        else if (CW == 2) GN_P(float, 2);
+        else              GN_P(float, 1);
     } else {
         if (CW == 8)      GN_P(uint16_t, 8);
         else if (CW == 4) GN_P(uint16_t, 4);
-        else              GN_P(uint16_t, 2);
+        else if (CW == 2) GN_P(uint16_t, 2);
+        else              GN_P(uint16_t, 1);
     }
 #undef GN_P
     if (rc != RAD_OK) return R4D_NO(rc);
@@ -978,7 +1077,10 @@ extern "C" int r4d_rad_group_norm(const RadArgs* a, RadStream stream) {
                     (int)n, cpr, gs8, (int)ldx, (int)ldy, (int)is_f32(w), (int)is_f32(b),         \
                     modk, silu)
 #define GN_A(TX, TY)                                                                              \
-    do { if (CW == 8) GN_A2(TX, TY, 8); if (CW == 4) GN_A2(TX, TY, 4); GN_A2(TX, TY, 2); } while (0)
+    do { if (CW == 8) GN_A2(TX, TY, 8);                                                           \
+         else if (CW == 4) GN_A2(TX, TY, 4);                                                      \
+         else if (CW == 2) GN_A2(TX, TY, 2);                                                      \
+         else GN_A2(TX, TY, 1); } while (0)
     if (is_f32(x)) {
         if (is_f32(y)) GN_A(float, float);
         GN_A(float, uint16_t);

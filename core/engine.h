@@ -229,6 +229,25 @@ public:
     bool cvec_loaded() const { return cvec_.loaded(); }
     bool cvec_default_on() const { return cvec_default_.load(); }
     void set_cvec_default(bool on) { cvec_default_.store(on); }
+    int64_t max_seqs() const { return cfg_.max_seqs; }
+    int64_t max_in_flight() const {
+        const int64_t v = sched_.max_in_flight();
+        return cfg_.max_seqs > 0 && v > cfg_.max_seqs ? cfg_.max_seqs : v;
+    }
+    int set_max_in_flight(int64_t n) { return sched_.set_max_in_flight(n); }
+    /* --control-vector-slots (core/cvec.h, CvecSlots). With slots a request resolves the name it
+     * wants to a claim before it is submitted; the admin calls change what a name holds, from any
+     * thread but the step loop's, and return what CvecSlots returns (RAD_E_STATE also for a
+     * parked or stopping engine, nothing written). */
+    bool cvec_slotted() const { return cvec_slots_ != nullptr; }
+    int  cvec_acquire(const std::string& name, CvecSlots::Lease* out, std::string* err);
+    std::string cvec_list_json() const;
+    int  cvec_upload_bytes(const std::string& name, std::vector<uint8_t> bytes,
+                           const CvecTune& tune, std::string* err);
+    int  cvec_upload_path(const std::string& name, const std::string& path, const CvecTune& tune,
+                          std::string* err);
+    int  cvec_retune(const std::string& name, const CvecTune& tune, std::string* err);
+    int  cvec_remove(const std::string& name, std::string* err);
     /* {available, default, mode, first, last, n_embd, n_layers, scale, file} for /stats, the
      * admin route and the dashboard. */
     std::string cvec_json() const;
@@ -424,9 +443,16 @@ private:
     std::vector<TableCopy> table_files_;
     std::vector<const void*> table_file_src_;   /* the container address each of table_files_ replaces */
     int table_file_map(const uint8_t* src, int64_t n, int64_t foff, void** out, std::string* why);
-    /* --expert-profile: the decode ranking loaded once, before any rank plans, and handed to every
-     * rank's planner in place of the container's activation profile. */
+    /* --expert-profile: the decode ranking loaded once, before any rank declares, handed to the
+     * plugin (rad_expert_profile) and to every rank's planner in place of the container's
+     * activation profile. */
     std::vector<RadFileProfile> expert_profile_;
+    int expert_profile_load();
+    /* `prof` (model-wide expert ids) as rank `prog`'s own expert indices, through the container's
+     * directory; entries for experts the rank does not hold are dropped. RAD_E_NOTFOUND when the
+     * directory numbers no expert unit of the program (a checkpoint served directly). */
+    int profile_to_local(const Program& prog, const RadFileProfile* prof, int64_t n,
+                         std::vector<RadFileProfile>* out) const;
     int load_weights();
     void seal_base_weights();
     /* After a page-in: every weight with a byte in `spans` (memory the page-in mapped back empty,
@@ -1048,6 +1074,17 @@ private:
      * reused by a step that would compute different hidden states from the same tokens. */
     ControlVector                  cvec_;
     std::vector<RadControlVector>  cvec_views_;
+    /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
+     * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
+    std::unique_ptr<CvecSlots>     cvec_slots_;
+    int  cvec_slots_bringup(const std::string& file, const std::string& tried);
+    int  cvec_write(int slot, const std::vector<float>& rows, std::string* err);
+    int  cvec_copy(int slot, const std::vector<float>& rows, std::string* err);
+    CvecSlots::Writer cvec_writer() {
+        return [this](int slot, const std::vector<float>& rows, std::string* err) {
+            return cvec_write(slot, rows, err);
+        };
+    }
     uint64_t                       cvec_salt_ = 0;
     /* Runtime default for requests that name no choice (flippable through
      * POST /admin/control-vector). Atomic: the server's admin thread writes it while
